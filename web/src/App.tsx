@@ -46,6 +46,7 @@ export default function App() {
   });
   const [authOpen, setAuthOpen] = useState(false);
   const [authError, setAuthError] = useState("");
+  const [recoveryMode, setRecoveryMode] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<OwnerProfile | null>(null);
   const [isOwner, setIsOwner] = useState(false);
@@ -124,10 +125,30 @@ export default function App() {
     const supabase = getSupabaseClient();
 
     const initAuth = async () => {
-      if (window.location.pathname === "/auth/callback") {
+      const currentUrl = new URL(window.location.href);
+      const isCallback = currentUrl.pathname === "/auth/callback";
+      const code = currentUrl.searchParams.get("code");
+      const isRecoveryHash = window.location.hash.includes("type=recovery");
+
+      if (isCallback && code) {
+        const { error: exchangeError } = await supabase.auth.exchangeCodeForSession(code);
+        if (exchangeError) {
+          setAuthError(exchangeError.message);
+          setAuthOpen(true);
+        }
+      }
+
+      const { data } = await supabase.auth.getSession();
+
+      if (isCallback) {
         window.history.replaceState({}, document.title, "/");
       }
-      const { data } = await supabase.auth.getSession();
+
+      if (isRecoveryHash) {
+        setRecoveryMode(true);
+        setAuthOpen(true);
+      }
+
       if (data.session) {
         await hydrateOwnerWorkspace(data.session, true);
       }
@@ -137,7 +158,12 @@ export default function App() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (event === "PASSWORD_RECOVERY") {
+        setRecoveryMode(true);
+        setAuthOpen(true);
+        return;
+      }
       if (nextSession) {
         void hydrateOwnerWorkspace(nextSession, false);
       } else {
@@ -392,8 +418,20 @@ export default function App() {
       <AuthModal
         open={authOpen}
         externalError={authError}
-        onClose={() => setAuthOpen(false)}
-        onSignedIn={() => setAuthOpen(false)}
+        recoveryMode={recoveryMode}
+        onClose={() => {
+          setRecoveryMode(false);
+          setAuthOpen(false);
+        }}
+        onSignedIn={() => {
+          setRecoveryMode(false);
+          setAuthOpen(false);
+        }}
+        onPasswordUpdated={() => {
+          setRecoveryMode(false);
+          setAuthOpen(false);
+          showToast("Owner password updated successfully");
+        }}
       />
       {toast && <div className="toast">{toast}</div>}
     </div>
