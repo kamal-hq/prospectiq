@@ -1,0 +1,144 @@
+# NEEDS APPROVAL — Exact Proposed Diff for Python Scraper Engine Hardening
+# Per AGENTS.md Hard Stop ("Altering any API request logic, endpoints, or pagination methods"),
+# this diff has NOT been applied to engine/. Review proposals/02_engine_ssrf_and_limits_plan.md
+# and apply only after explicit owner approval.
+
+diff --git a/engine/stealth.py b/engine/stealth.py
+--- a/engine/stealth.py
++++ b/engine/stealth.py
+@@ -15,6 +15,7 @@
+ """
+ 
++import ipaddress
+ import logging
+ import random
+ import socket
+@@ -64,6 +65,9 @@ except Exception:
+ 
+ # In-memory DNS cache to avoid redundant lookups within a run
+ _DNS_IP_CACHE: Dict[str, Optional[str]] = {}
++MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB cap against OOM / tarpit responses
++MAX_REDIRECT_HOPS = 5
++ALLOWED_SCHEMES = ("http", "https")
+ 
+ 
+ def human_delay(mode: str = "request", min_bound: float = 1.0, max_bound: float = 12.0) -> float:
+@@ -179,6 +183,39 @@ def resolve_host_ipv4(hostname: str) -> Optional[str]:
+     _DNS_IP_CACHE[host] = None
+     return None
+ 
++
++class UnsafeTargetError(ValueError):
++    """Raised when a target URL resolves to a non-public IP or disallowed scheme/port."""
++
++
++def validate_public_target(url: str) -> str:
++    """
++    Enforce SSRF protection before any outbound request:
++      - Allows only http:// or https:// schemes.
++      - Blocks non-standard ports (allows only 80 / 443 / default).
++      - Rejects loopback, RFC1918 private, link-local (169.254.169.254 cloud metadata),
++        CGNAT, multicast, unspecified, and reserved IPv4/IPv6 targets.
++    Returns the validated public IPv4 address for optional pinning via CurlOpt.RESOLVE.
++    """
++    parsed = urllib.parse.urlsplit(url)
++    if parsed.scheme.lower() not in ALLOWED_SCHEMES:
++        raise UnsafeTargetError(f"Blocked disallowed URL scheme: {parsed.scheme}")
++    if parsed.port not in (None, 80, 443):
++        raise UnsafeTargetError(f"Blocked non-standard port: {parsed.port}")
++    host = (parsed.hostname or "").strip().lower()
++    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
++        raise UnsafeTargetError(f"Blocked local hostname: {host}")
++
++    # Reject literal non-global IP addresses directly
++    try:
++        literal_ip = ipaddress.ip_address(host)
++        if not literal_ip.is_global:
++            raise UnsafeTargetError(f"Blocked non-public IP literal: {host}")
++        return str(literal_ip)
++    except ValueError:
++        pass
++
++    resolved_ip = resolve_host_ipv4(host)
++    if not resolved_ip:
++        raise UnsafeTargetError(f"Could not resolve hostname to public IPv4: {host}")
++    ip_obj = ipaddress.ip_address(resolved_ip)
++    if not ip_obj.is_global:
++        raise UnsafeTargetError(f"Blocked non-public resolved IP ({resolved_ip}) for host {host}")
++    return resolved_ip
++
+ 
+ def _is_dns_resolution_error(exc: Exception) -> bool:
+@@ -232,12 +269,16 @@ def _get_with_optional_resolve(
+     call_kwargs = dict(kwargs)
++    existing_opts = dict(call_kwargs.get("curl_options") or {})
++    if CurlOpt is not None and hasattr(CurlOpt, "MAXFILESIZE"):
++        existing_opts[CurlOpt.MAXFILESIZE] = MAX_RESPONSE_BYTES
+     if resolved_ip and CurlOpt is not None and hasattr(CurlOpt, "RESOLVE"):
+         parsed = urllib.parse.urlsplit(target_url)
+         host = parsed.hostname
+         if host:
+             resolve_entries: List[str] = [
+                 f"{host}:443:{resolved_ip}",
+                 f"{host}:80:{resolved_ip}",
+             ]
+-            existing_opts = dict(call_kwargs.get("curl_options") or {})
+             existing_opts[CurlOpt.RESOLVE] = resolve_entries
+-            call_kwargs["curl_options"] = existing_opts
++    if existing_opts:
++        call_kwargs["curl_options"] = existing_opts
+ 
+     if impersonate:
+         return target_session.get(
+@@ -255,6 +296,35 @@ def _execute_get(
+     allow_http_fallback: bool = True,
+     **kwargs: Any,
+ ) -> Response:
++    """
++    Step through redirects manually (max MAX_REDIRECT_HOPS) and re-validate
++    every hop with validate_public_target() + CurlOpt.RESOLVE pinning to prevent
++    SSRF via 301/302 redirect chains and DNS rebinding.
++    """
++    follow_redirects = bool(kwargs.pop("allow_redirects", True))
++    current_url = target_url
++    for _hop in range(MAX_REDIRECT_HOPS + 1):
++        pinned_ip = validate_public_target(current_url)
++        resp = _get_with_optional_resolve(
++            target_session,
++            current_url,
++            effective_timeout,
++            impersonate=impersonate,
++            resolved_ip=pinned_ip,
++            allow_redirects=False,
++            **kwargs,
++        )
++        content_len = len(getattr(resp, "content", b"") or b"")
++        if content_len > MAX_RESPONSE_BYTES:
++            raise ValueError(f"Response exceeded {MAX_RESPONSE_BYTES} byte safety cap")
++        if follow_redirects and resp.status_code in (301, 302, 303, 307, 308):
++            location = resp.headers.get("location") or resp.headers.get("Location")
++            if not location:
++                return resp
++            current_url = urllib.parse.urljoin(current_url, location)
++            continue
++        return resp
++    raise ValueError(f"Exceeded max redirect hops ({MAX_REDIRECT_HOPS})")
++
++diff --git a/engine/extractor.py b/engine/extractor.py
++--- a/engine/extractor.py
+++++ b/engine/extractor.py
++@@ -484,8 +484,12 @@ def _query_hunter_api(
++         return [], None
++ 
++     try:
++-        api_url = f"https://api.hunter.io/v2/domain-search?domain={domain}&api_key={HUNTER_API_KEY}"
++-        response = stealth.get(api_url, session=session, apply_delay=False)
+++        response = stealth.get(
+++            "https://api.hunter.io/v2/domain-search",
+++            params={"domain": domain, "api_key": HUNTER_API_KEY},
+++            session=session,
+++            apply_delay=False,
+++        )
++ 
++         if response.status_code == 429:
++             log.warning("Hunter.io returned HTTP 429 (Quota/Rate limit).")
