@@ -6,6 +6,7 @@ import Sidebar from "@/components/layout/Sidebar";
 import TopBar from "@/components/layout/TopBar";
 import LeadDrawer from "@/components/leads/LeadDrawer";
 import LeadTable from "@/components/leads/LeadTable";
+import LegalView from "@/components/legal/LegalView";
 import ScraperView from "@/components/scraper/ScraperView";
 import SettingsView from "@/components/settings/SettingsView";
 import { leads as staticDummyLeads } from "@/data/mockLeads";
@@ -29,6 +30,7 @@ import type {
   BusinessLead,
   ExclusionPatternType,
   ExclusionRule,
+  LegalTab,
   OutreachStatus,
   OwnerProfile,
   ScrapeJob,
@@ -36,8 +38,19 @@ import type {
   View,
 } from "@/lib/types";
 
+function legalTabFromPath(pathname: string): LegalTab | null {
+  const clean = pathname.replace(/\/+$/, "").toLowerCase();
+  if (clean === "/privacy") return "privacy";
+  if (clean === "/terms") return "terms";
+  if (clean === "/data-deletion") return "data-deletion";
+  return null;
+}
+
 export default function App() {
-  const [view, setView] = useState<View>("dashboard");
+  const initialLegalTab =
+    typeof window !== "undefined" ? legalTabFromPath(window.location.pathname) : null;
+  const [view, setView] = useState<View>(initialLegalTab ? "legal" : "dashboard");
+  const [legalTab, setLegalTab] = useState<LegalTab>(initialLegalTab ?? "privacy");
   const [collapsed, setCollapsed] = useState(false);
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     if (typeof window === "undefined") return "light";
@@ -76,6 +89,40 @@ export default function App() {
   }, [theme]);
 
   const toggleTheme = () => setTheme((curr) => (curr === "dark" ? "light" : "dark"));
+
+  const navigateView = useCallback((nextView: View) => {
+    setView(nextView);
+    if (nextView !== "legal" && typeof window !== "undefined") {
+      if (legalTabFromPath(window.location.pathname)) {
+        window.history.pushState({}, document.title, "/");
+      }
+    }
+  }, []);
+
+  const openLegal = useCallback((tab: LegalTab) => {
+    setLegalTab(tab);
+    setView("legal");
+    if (typeof window !== "undefined") {
+      const targetPath = `/${tab}`;
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, document.title, targetPath);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const tab = legalTabFromPath(window.location.pathname);
+      if (tab) {
+        setLegalTab(tab);
+        setView("legal");
+      } else {
+        setView((curr) => (curr === "legal" ? "dashboard" : curr));
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   const resetToDummyPortfolioMode = useCallback(() => {
     setIsOwner(false);
@@ -344,7 +391,7 @@ export default function App() {
       )}
       <Sidebar
         view={view}
-        setView={setView}
+        setView={navigateView}
         collapsed={collapsed}
         setCollapsed={setCollapsed}
         isOwner={isOwner}
@@ -352,6 +399,7 @@ export default function App() {
         hotCount={hotCount}
         hasRunningJob={hasRunningJob}
         onAuthAction={() => void handleAuthAction()}
+        onOpenLegal={openLegal}
       />
       <div className="app-main">
         <TopBar
@@ -361,7 +409,7 @@ export default function App() {
           onToggleTheme={toggleTheme}
           searchQuery={globalSearch}
           onSearchChange={handleGlobalSearch}
-          onRun={() => (isOwner ? setView("scraper") : setAuthOpen(true))}
+          onRun={() => (isOwner ? navigateView("scraper") : setAuthOpen(true))}
           onMenu={() => setCollapsed(!collapsed)}
         />
         <main>
@@ -372,7 +420,7 @@ export default function App() {
               quotas={quotas}
               isOwner={isOwner}
               theme={theme}
-              onNavigate={setView}
+              onNavigate={navigateView}
             />
           )}
           {view === "leads" && (
@@ -406,7 +454,30 @@ export default function App() {
               onRequireAuth={() => setAuthOpen(true)}
             />
           )}
+          {view === "legal" && (
+            <LegalView
+              activeTab={legalTab}
+              onSelectTab={openLegal}
+              isOwner={isOwner}
+              onNavigate={navigateView}
+            />
+          )}
         </main>
+        <footer className="app-footer">
+          <span>ProspectIQ v3.0 · Built by Muhammad Kamal · MIT License</span>
+          <div className="app-footer-links">
+            <button type="button" onClick={() => openLegal("privacy")}>
+              Privacy Policy
+            </button>
+            <button type="button" onClick={() => openLegal("terms")}>
+              Terms of Service
+            </button>
+            <button type="button" onClick={() => openLegal("data-deletion")}>
+              Data Deletion &amp; Opt-Out
+            </button>
+            <a href="mailto:muhammad.kamal.hq@gmail.com">muhammad.kamal.hq@gmail.com</a>
+          </div>
+        </footer>
       </div>
       <LeadDrawer
         lead={activeLead}
@@ -432,6 +503,7 @@ export default function App() {
           setAuthOpen(false);
           showToast("Owner password updated successfully");
         }}
+        onOpenLegal={openLegal}
       />
       {toast && <div className="toast">{toast}</div>}
     </div>

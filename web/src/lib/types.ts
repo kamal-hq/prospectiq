@@ -1,4 +1,5 @@
-export type View = "dashboard" | "leads" | "scraper" | "settings";
+export type View = "dashboard" | "leads" | "scraper" | "settings" | "legal";
+export type LegalTab = "privacy" | "terms" | "data-deletion";
 
 export type WebsiteStatus = "LIVE" | "WAF_PROTECTED" | "PARKED" | "BROKEN" | "NO_WEBSITE";
 export type PitchTier = "HOT" | "WARM" | "COLD";

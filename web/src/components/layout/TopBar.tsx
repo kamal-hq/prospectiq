@@ -7,6 +7,7 @@ const labels: Record<View, { eyebrow: string; title: string }> = {
   leads: { eyebrow: "Intelligence", title: "Lead Explorer" },
   scraper: { eyebrow: "Automation", title: "Auto-Scraper" },
   settings: { eyebrow: "Workspace", title: "Quota & Settings" },
+  legal: { eyebrow: "Compliance", title: "Privacy & Terms" },
 };
 
 interface TopBarProps {

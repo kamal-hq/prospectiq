@@ -1,6 +1,7 @@
 import { LockKeyhole, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { getAuthCallbackUrl, getSupabaseClient, isSupabaseConfigured } from "@/lib/supabase";
+import type { LegalTab } from "@/lib/types";
 
 interface AuthModalProps {
   open: boolean;
@@ -9,6 +10,7 @@ interface AuthModalProps {
   onClose: () => void;
   onSignedIn: () => void;
   onPasswordUpdated?: () => void;
+  onOpenLegal?: (tab: LegalTab) => void;
 }
 
 export default function AuthModal({
@@ -18,6 +20,7 @@ export default function AuthModal({
   onClose,
   onSignedIn,
   onPasswordUpdated,
+  onOpenLegal,
 }: AuthModalProps) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -231,6 +234,40 @@ export default function AuthModal({
             Continue demo preview
           </button>
         </div>
+
+        {onOpenLegal && (
+          <div className="auth-legal">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenLegal("privacy");
+              }}
+            >
+              Privacy Policy
+            </button>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenLegal("terms");
+              }}
+            >
+              Terms of Service
+            </button>
+            <span>·</span>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenLegal("data-deletion");
+              }}
+            >
+              Data Deletion
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );
