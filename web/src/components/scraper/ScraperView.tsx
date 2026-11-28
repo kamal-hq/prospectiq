@@ -1,6 +1,7 @@
 import { Check, CirclePlus, ExternalLink, LockKeyhole, Play, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { ScrapeJob, TargetQueueItem } from "@/lib/types";
+import { safeExternalUrl } from "@/lib/urlSafety";
 
 interface ScraperViewProps {
   isOwner: boolean;
@@ -294,11 +295,16 @@ export default function ScraperView({
                 </span>
                 <time className="mono">{formatDuration(job.started_at, job.finished_at)}</time>
                 <button
-                  disabled={!job.github_run_url}
-                  onClick={() =>
-                    job.github_run_url &&
-                    window.open(job.github_run_url, "_blank", "noopener,noreferrer")
-                  }
+                  disabled={!safeExternalUrl(job.github_run_url, { httpsOnly: true, allowedHosts: ["github.com"] })}
+                  onClick={() => {
+                    const safeUrl = safeExternalUrl(job.github_run_url, {
+                      httpsOnly: true,
+                      allowedHosts: ["github.com"],
+                    });
+                    if (safeUrl) {
+                      window.open(safeUrl, "_blank", "noopener,noreferrer");
+                    }
+                  }}
                   title="Open GitHub Actions run logs"
                 >
                   <ExternalLink size={14} />
