@@ -357,15 +357,20 @@ BEGIN
 END;
 $$;
 
--- 6. Explicit per-function privilege lockdown (revoke PUBLIC & anon; grant authenticated & service_role)
+-- 6. Explicit per-function privilege lockdown
+--    - PUBLIC & anon get ZERO EXECUTE on all functions.
+--    - `assert_owner_rpc_access()` is strictly internal (called inside the SECURITY DEFINER RPCs
+--      running as `postgres`), so revoke EXECUTE from `authenticated` as well.
+--    - `is_owner()` & the 3 RPCs remain executable by `authenticated` + `service_role`,
+--      and fail closed internally via `assert_owner_rpc_access()` for non-owner JWTs.
 REVOKE ALL ON FUNCTION prospectiq.is_owner() FROM PUBLIC, anon;
-REVOKE ALL ON FUNCTION prospectiq.assert_owner_rpc_access() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION prospectiq.assert_owner_rpc_access() FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION prospectiq.upsert_lead(JSONB) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION prospectiq.check_and_increment_quota(TEXT, TEXT, INTEGER) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION prospectiq.advance_target_cursor(UUID, INTEGER, INTEGER) FROM PUBLIC, anon;
 
 GRANT EXECUTE ON FUNCTION prospectiq.is_owner() TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION prospectiq.assert_owner_rpc_access() TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION prospectiq.assert_owner_rpc_access() TO service_role;
 GRANT EXECUTE ON FUNCTION prospectiq.upsert_lead(JSONB) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION prospectiq.check_and_increment_quota(TEXT, TEXT, INTEGER) TO authenticated, service_role;
 GRANT EXECUTE ON FUNCTION prospectiq.advance_target_cursor(UUID, INTEGER, INTEGER) TO authenticated, service_role;

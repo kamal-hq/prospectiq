@@ -1,115 +1,70 @@
-# Shared-Database RPC Hardening Test Plan (`01_shared_db_rpc_hardening.sql`)
+# Shared-Database RPC Hardening Runbook & Test Plan (`proposals/01`)
 
-> **SHARED-DATABASE WARNING:** `shared-apps` (`https://hlxkgikqmljthjsbhzhq.supabase.co`) is shared with **Cadence** (public signup via email, Google, and GitHub). Every SQL change in `proposals/01_shared_db_rpc_hardening.sql` **must be checked against Cadence before applying**. This proposal touches ONLY objects inside schema `prospectiq.*` and never alters `public.*`, `cadence.*`, or `auth.*`.
-
----
-
-## 1. Pre-Apply Checks Against Cadence
-
-1. Confirm Cadence does not reference any object in schema `prospectiq.*` (expected: zero references; Cadence uses `cadence.*`).
-2. Confirm `Exposed schemas` in Supabase Dashboard -> **Project Settings -> Data API** remains `public, cadence, prospectiq`.
-3. Confirm `prospectiq.app_config` contains the exact Owner UUID for `muhammad.kamal.hq@gmail.com`:
-   ```sql
-   SELECT key, updated_at FROM prospectiq.app_config WHERE key = 'owner_user_id';
-   ```
+> **SHARED-DATABASE WARNING:** `shared-apps` (`https://hlxkgikqmljthjsbhzhq.supabase.co`) is co-hosted with **Cadence**, which allows public user signup (email, Google, and GitHub). Every SQL change in `proposals/01_shared_db_rpc_hardening.sql` **must be checked against Cadence before applying**.
+>
+> **Cadence Isolation Guarantee:** `proposals/01_shared_db_preflight.sql` is strictly read-only, and `proposals/01_shared_db_rpc_hardening.sql`, `proposals/01_shared_db_postverify.sql`, and `proposals/01_shared_db_rpc_hardening_rollback.sql` touch **ONLY schema `prospectiq.*`** — zero objects in `cadence`, `public`, or `auth` are created, altered, or dropped.
 
 ---
 
-## 2. Automated SQL Proof (Run Inside a Rolled-Back Transaction in SQL Editor)
+## 1. Caller Identity Audit & Proof (Code-Verified)
 
-After applying `proposals/01_shared_db_rpc_hardening.sql`, run this verification script in the Supabase SQL Editor (the outer `ROLLBACK` ensures zero test data is left behind):
+ProspectIQ uses **publishable key + Owner email/password JWT login** (`role = 'authenticated'`, `sub = owner_user_id`) — **never `service_role`**:
 
-```sql
-BEGIN;
+| RPC in `prospectiq.*` | Current Callers (Verified in Repo) | Auth Identity Used Today | Frontend Calls It? | Will Existing Callers Still Pass After `01_shared_db_rpc_hardening.sql`? |
+| --- | --- | --- | --- | --- |
+| `prospectiq.upsert_lead(JSONB)` | `engine/database.py:570` (`upsert_lead_with_status`, invoked by GitHub Actions `.github/workflows/auto-scrape.yml` and local CLI cloud mode) | **Publishable key + Owner password login** (`engine/database.py:185` -> `role='authenticated'`, `auth.uid() = owner_user_id`; ZERO `service_role`) | **NO** | **YES.** `GRANT EXECUTE ... TO authenticated` is preserved, and `assert_owner_rpc_access()` permits the call immediately when `prospectiq.is_owner()` is `TRUE` (which compares signed `auth.uid()` against `prospectiq.app_config`). |
+| `prospectiq.check_and_increment_quota(TEXT, TEXT, INTEGER)` | `engine/tracker.py:117` (`_check_and_increment_cloud`, invoked by GitHub Actions / CLI before SerpApi, Brave, and Hunter API calls) | **Publishable key + Owner password login** (`engine/database.py:185` -> `role='authenticated'`, `auth.uid() = owner_user_id`) | **NO** (Frontend reads `api_quotas` table via RLS `SELECT` only) | **YES.** Same Owner `authenticated` JWT path passes `prospectiq.is_owner()` inside `assert_owner_rpc_access()`. |
+| `prospectiq.advance_target_cursor(UUID, INTEGER, INTEGER)` | `engine/database.py:1002` (`advance_target_cursor`, invoked by GitHub Actions / CLI `--queue` runs in `engine/main.py:548`) | **Publishable key + Owner password login** (`engine/database.py:185` -> `role='authenticated'`, `auth.uid() = owner_user_id`) | **NO** | **YES.** Same Owner `authenticated` JWT path passes `prospectiq.is_owner()` inside `assert_owner_rpc_access()`. |
+| *(Frontend & Vercel API)* | `web/src/lib/prospectiqApi.ts`, `web/api/scrape-trigger.ts` | Publishable key + Owner JWT (`POST /api/scrape-trigger` + PostgREST table CRUD + Realtime) | Direct table CRUD only; **0** RPC calls | **YES.** No table grants or RLS policies change on `leads`, `scrape_jobs`, `target_queue`, `api_quotas`, `exclusions`, or `profiles`. |
 
--- A. Simulate a stranger signed up via Cadence (non-owner authenticated JWT)
-SET LOCAL ROLE authenticated;
-SELECT set_config(
-    'request.jwt.claims',
-    json_build_object(
-        'sub', '00000000-0000-0000-0000-000000000001',
-        'role', 'authenticated',
-        'email', 'stranger@cadence-user.example'
-    )::text,
-    true
-);
+### Why Non-Owners & `anon` Are Blocked After the Fix
 
--- A1. Confirm is_owner() returns FALSE
-SELECT prospectiq.is_owner() AS stranger_is_owner; -- MUST be false
-
--- A2. Confirm direct SELECT on all workspace tables returns 0 rows
-SELECT count(*) AS stranger_leads FROM prospectiq.leads;               -- MUST be 0
-SELECT count(*) AS stranger_jobs FROM prospectiq.scrape_jobs;          -- MUST be 0
-SELECT count(*) AS stranger_queue FROM prospectiq.target_queue;        -- MUST be 0
-SELECT count(*) AS stranger_quotas FROM prospectiq.api_quotas;         -- MUST be 0
-SELECT count(*) AS stranger_exclusions FROM prospectiq.exclusions;     -- MUST be 0
-SELECT count(*) AS stranger_profiles FROM prospectiq.profiles;         -- MUST be 0
-
--- A3. Confirm all 3 SECURITY DEFINER RPCs REJECT the stranger with 42501
-DO $$
-BEGIN
-    BEGIN
-        PERFORM prospectiq.upsert_lead('{"business_name":"Injected","city":"Austin, TX","industry":"Plumbing"}'::jsonb);
-        RAISE EXCEPTION 'FAIL: stranger was allowed to call upsert_lead!';
-    EXCEPTION WHEN insufficient_privilege THEN
-        RAISE NOTICE 'PASS: upsert_lead rejected stranger (42501)';
-    END;
-
-    BEGIN
-        PERFORM * FROM prospectiq.check_and_increment_quota('2099-01', 'serpapi', 250);
-        RAISE EXCEPTION 'FAIL: stranger was allowed to call check_and_increment_quota!';
-    EXCEPTION WHEN insufficient_privilege THEN
-        RAISE NOTICE 'PASS: check_and_increment_quota rejected stranger (42501)';
-    END;
-
-    BEGIN
-        PERFORM prospectiq.advance_target_cursor('00000000-0000-0000-0000-000000000001'::uuid, 1, 20);
-        RAISE EXCEPTION 'FAIL: stranger was allowed to call advance_target_cursor!';
-    EXCEPTION WHEN insufficient_privilege THEN
-        RAISE NOTICE 'PASS: advance_target_cursor rejected stranger (42501)';
-    END;
-END;
-$$;
-
-RESET ROLE;
-
--- B. Simulate the ProspectIQ Owner JWT (reads real owner_user_id from app_config)
-DO $$
-DECLARE
-    v_owner_id TEXT;
-    v_outcome  TEXT;
-BEGIN
-    SELECT value INTO v_owner_id FROM prospectiq.app_config WHERE key = 'owner_user_id';
-    PERFORM set_config(
-        'request.jwt.claims',
-        json_build_object('sub', v_owner_id, 'role', 'authenticated')::text,
-        true
-    );
-    SET LOCAL ROLE authenticated;
-
-    IF NOT prospectiq.is_owner() THEN
-        RAISE EXCEPTION 'FAIL: Owner is_owner() returned false!';
-    END IF;
-
-    -- Owner can invoke RPCs normally
-    SELECT prospectiq.upsert_lead(
-        '{"business_name":"Audit Smoke Test Co","city":"Austin, TX","industry":"Plumbing"}'::jsonb
-    ) INTO v_outcome;
-    RAISE NOTICE 'PASS: Owner upsert_lead returned %', v_outcome;
-END;
-$$;
-
-ROLLBACK;
-```
+- **Cadence Public-Signup Stranger (`authenticated` role, non-owner `sub`):**
+  - Has `session_user = 'authenticator'` (PostgREST connection role) and JWT claim `role = 'authenticated'`.
+  - In `assert_owner_rpc_access()`: `prospectiq.is_owner()` evaluates `FALSE` (because `auth.uid() != owner_user_id`), `v_direct_superuser` is `FALSE`, and `v_jwt_role = 'service_role'` is `FALSE` -> **raises `SQLSTATE 42501` (`Forbidden: ProspectIQ owner authentication required`)**.
+- **Unauthenticated Visitor (`anon` role):**
+  - Has **no `EXECUTE` privilege** (`REVOKE ALL ... FROM PUBLIC, anon`), rejected at the Postgres privilege layer (`42501 permission denied for function`) before the function body even executes.
+- **SQL Editor Superuser (`postgres` / `supabase_admin`) & Emergency `service_role`:**
+  - Direct SQL Editor runs have `session_user IN ('postgres', 'supabase_admin')` with `request.jwt.claims` unset, and explicit `service_role` JWT calls have `v_jwt_role = 'service_role'`, so administrative maintenance continues working safely.
 
 ---
 
-## 3. End-to-End HTTP & Realtime Proof (PostgREST + Realtime)
+## 2. Exact Order of Apply & Verification Steps (Do Today)
 
-Using a test account signed up through Cadence (holding a real non-owner `authenticated` JWT `STRANGER_JWT`) and the publishable key (`NEXT_PUBLIC_SUPABASE_ANON_KEY`):
+### Step 1 — Pre-Flight Inspection (Read-Only)
+1. Open **Supabase Dashboard** -> project `shared-apps` -> **SQL Editor -> New Query**.
+2. Paste and run [`proposals/01_shared_db_preflight.sql`](01_shared_db_preflight.sql).
+3. Verify in the output:
+   - Query 2 shows current `EXECUTE` grants on `upsert_lead`, `check_and_increment_quota`, `advance_target_cursor`.
+   - Query 5 confirms `owner_user_id` is a valid UUID matching `muhammad.kamal.hq@gmail.com`.
+   - Query 6 returns **0 rows** (proving zero objects in `cadence` or `public` depend on `prospectiq.*`).
 
-1. **RPC rejection check (must return HTTP 403 / `42501`):**
+### Step 2 — Apply Hardening Migration (`prospectiq.*` ONLY)
+1. In the SQL Editor, paste and run the entire contents of [`proposals/01_shared_db_rpc_hardening.sql`](01_shared_db_rpc_hardening.sql).
+2. Confirm clean transaction `COMMIT` with zero errors.
+
+### Step 3 — Run Rolled-Back Post-Verify Simulation (`BEGIN; ... ROLLBACK;`)
+1. Paste and run [`proposals/01_shared_db_postverify.sql`](01_shared_db_postverify.sql) in the SQL Editor.
+2. Confirm the `Messages` tab prints **PASS** for every assertion:
+   - `[stranger]`: `is_owner() = FALSE`, 0 rows on all 6 tables, `42501` rejection on `app_config`, `assert_owner_rpc_access()`, `upsert_lead`, `check_and_increment_quota`, and `advance_target_cursor`.
+   - `[anon]`: `42501` rejection on `leads`, `is_owner()`, and all 3 RPCs.
+   - `[owner]`: `is_owner() = TRUE`, plus `upsert_lead`, `check_and_increment_quota`, and `advance_target_cursor` all succeed cleanly.
+3. Because the script ends with `ROLLBACK;`, zero test rows or quota changes persist.
+
+### Step 4 — Manual GitHub Actions `workflow_dispatch` Verification (End-to-End Pipeline Proof)
+1. Open GitHub -> `kamal-hq/prospectiq` -> **Actions** -> **ProspectIQ Auto-Scraper** -> **Run workflow**.
+2. First run a **zero-credit smoke test** (`mode = mock`, `cities = ["Austin, TX"]`, `niches = ["Plumbing"]`, `max_results = 5`) OR a minimal live run (`mode = live`, `cities = ["Houston, TX"]`, `niches = ["Plumbing"]`, `max_results = 5`, or leave cities/niches blank to exercise `advance_target_cursor` in queue mode).
+3. Confirm the GitHub Actions job completes green:
+   - `database.get_supabase_schema_client()` signs in as Owner with publishable key.
+   - `check_and_increment_quota` increments `prospectiq.api_quotas` (live mode).
+   - `upsert_lead` writes/updates `prospectiq.leads`.
+   - `advance_target_cursor` advances `prospectiq.target_queue` (when cities/niches left blank for queue mode).
+   - `prospectiq.scrape_jobs` updates cleanly to `COMPLETED` in `https://kamal-prospectiq.vercel.app/`.
+
+### Step 5 — Optional HTTP / Realtime Proof & Cadence Regression Check
+1. If testing with a non-owner account created via Cadence (`STRANGER_JWT`):
    ```bash
+   # Expect HTTP 403 / 42501 Forbidden
    curl -i -X POST "https://hlxkgikqmljthjsbhzhq.supabase.co/rest/v1/rpc/check_and_increment_quota" \
      -H "apikey: $NEXT_PUBLIC_SUPABASE_ANON_KEY" \
      -H "Authorization: Bearer $STRANGER_JWT" \
@@ -117,18 +72,12 @@ Using a test account signed up through Cadence (holding a real non-owner `authen
      -H "Content-Type: application/json" \
      -d '{"p_month_key":"2099-01","p_provider":"serpapi","p_monthly_limit":250}'
    ```
-2. **Anon rejection check (must return HTTP 401/403 permission denied):**
-   ```bash
-   curl -i "https://hlxkgikqmljthjsbhzhq.supabase.co/rest/v1/leads?select=id" \
-     -H "apikey: $NEXT_PUBLIC_SUPABASE_ANON_KEY" \
-     -H "Accept-Profile: prospectiq"
-   ```
-3. **Realtime isolation check:**
-   - Open a Supabase Realtime JS client authenticated with `STRANGER_JWT` subscribed to `postgres_changes` on `{ schema: 'prospectiq', table: 'leads' }` and `{ schema: 'prospectiq', table: 'scrape_jobs' }`.
-   - As Owner in ProspectIQ UI, update a lead's `outreach_notes`.
-   - Confirm the stranger client receives **0** broadcast events.
-4. **Owner regression check:**
-   - Sign in as `muhammad.kamal.hq@gmail.com` on `https://kamal-prospectiq.vercel.app/`.
-   - Verify Command Center, Lead Explorer, Lead Drawer notes save, Auto-Scraper queue toggle, and a `mock` mode dispatch via GitHub Actions (`auto-scrape.yml`) all succeed.
-5. **Cadence regression check:**
-   - Sign in on `https://kamal-cadence.vercel.app` and verify normal Cadence reads and writes work without errors.
+2. Sign in to **Cadence** (`https://kamal-cadence.vercel.app`) and confirm normal Cadence reads and writes remain completely unaffected.
+
+---
+
+## 3. Emergency Rollback
+
+If an unexpected regression occurs in the Owner pipeline:
+1. Run [`proposals/01_shared_db_rpc_hardening_rollback.sql`](01_shared_db_rpc_hardening_rollback.sql) in the `shared-apps` SQL Editor.
+2. Inspect why Owner calls failed (most commonly `prospectiq.app_config.owner_user_id` mismatch) before re-applying the hardened RPCs.

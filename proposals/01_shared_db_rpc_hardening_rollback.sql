@@ -274,6 +274,14 @@ END;
 $$;
 
 DROP FUNCTION IF EXISTS prospectiq.assert_owner_rpc_access();
+REVOKE ALL ON FUNCTION prospectiq.is_owner() FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION prospectiq.upsert_lead(JSONB) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION prospectiq.check_and_increment_quota(TEXT, TEXT, INTEGER) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION prospectiq.advance_target_cursor(UUID, INTEGER, INTEGER) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION prospectiq.is_owner() TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION prospectiq.upsert_lead(JSONB) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION prospectiq.check_and_increment_quota(TEXT, TEXT, INTEGER) TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION prospectiq.advance_target_cursor(UUID, INTEGER, INTEGER) TO authenticated, service_role;
 GRANT USAGE ON SCHEMA prospectiq TO anon, authenticated, service_role;
 
 COMMIT;
