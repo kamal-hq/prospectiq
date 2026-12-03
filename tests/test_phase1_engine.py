@@ -20,7 +20,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from engine import database, discovery, extractor, scorer, validator
+from engine import database, discovery, extractor, scorer, stealth, validator
 from engine import logger as app_logger
 from engine.models import BusinessLead, ContactEnrichment, RawCandidate, SiteAudit
 
@@ -384,6 +384,124 @@ class TestScorerAndDatabaseUpsert(unittest.TestCase):
             self.assertEqual(stored[0].email_status, "FOUND_SCRAPE")
             self.assertEqual(stored[0].outreach_status, "CONTACTED")
             self.assertEqual(stored[0].outreach_notes, "Left voicemail with owner")
+
+
+class TestStealthSsrfAndSizeCaps(unittest.TestCase):
+    def test_validate_public_target_blocks_private_loopback_metadata_and_bad_schemes(self):
+        blocked_urls = [
+            "http://127.0.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://100.64.0.1/",
+            "http://224.0.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://localhost/admin",
+            "http://printer.local/",
+            "file:///etc/passwd",
+            "http://example.com:8080/",
+        ]
+        for bad_url in blocked_urls:
+            with self.subTest(url=bad_url):
+                with self.assertRaises(stealth.UnsafeTargetError):
+                    stealth.validate_public_target(bad_url)
+
+        # Hostname resolving via DNS to metadata IP is also blocked
+        with patch("engine.stealth.resolve_host_ipv4", return_value="169.254.169.254"):
+            with self.assertRaises(stealth.UnsafeTargetError):
+                stealth.validate_public_target("https://rebind.attacker.example/")
+
+        # Public IPs and hostnames resolving to public IPs succeed
+        self.assertEqual(stealth.validate_public_target("https://93.184.216.34/"), "93.184.216.34")
+        with patch("engine.stealth.resolve_host_ipv4", return_value="93.184.216.34"):
+            self.assertEqual(stealth.validate_public_target("https://example.com/"), "93.184.216.34")
+
+    def test_redirect_to_metadata_ip_blocked_at_hop_2(self):
+        hop1_resp = MagicMock()
+        hop1_resp.status_code = 302
+        hop1_resp.headers = {"location": "http://169.254.169.254/latest/meta-data/"}
+        hop1_resp.content = b""
+        hop1_resp.text = ""
+
+        fake_session = MagicMock()
+        fake_session.get.return_value = hop1_resp
+
+        with patch("engine.stealth.resolve_host_ipv4", return_value="93.184.216.34"):
+            with self.assertRaises(stealth.UnsafeTargetError):
+                stealth.get(
+                    "https://public-site.example/",
+                    session=fake_session,
+                    apply_delay=False,
+                    allow_redirects=True,
+                )
+
+        # Session GET ran for hop 1 only; hop 2 to 169.254.169.254 was NEVER issued
+        self.assertEqual(fake_session.get.call_count, 1)
+
+    def test_oversized_response_blocked_and_validator_handles_cleanly(self):
+        oversized_resp = MagicMock()
+        oversized_resp.status_code = 200
+        oversized_resp.headers = {"content-length": str(stealth.MAX_RESPONSE_BYTES + 1024)}
+        oversized_resp.content = b"x" * 10
+        oversized_resp.text = "x" * 10
+
+        fake_session = MagicMock()
+        fake_session.get.return_value = oversized_resp
+
+        with patch("engine.stealth.resolve_host_ipv4", return_value="93.184.216.34"):
+            with self.assertRaises(stealth.ResponseTooLargeError):
+                stealth.get(
+                    "https://huge-tarpit.example/",
+                    session=fake_session,
+                    apply_delay=False,
+                )
+
+        with patch("engine.validator.stealth.get", side_effect=stealth.ResponseTooLargeError("too large")):
+            audit = validator.validate_url("https://huge-tarpit.example/")
+        self.assertFalse(audit.website_found)
+        self.assertEqual(audit.website_status, "BROKEN")
+        self.assertEqual(audit.http_status, "CONN_ERROR")
+
+    def test_max_redirect_hops_enforced(self):
+        loop_resp = MagicMock()
+        loop_resp.status_code = 302
+        loop_resp.headers = {"location": "https://loop.example/next"}
+        loop_resp.content = b""
+        loop_resp.text = ""
+
+        fake_session = MagicMock()
+        fake_session.get.return_value = loop_resp
+
+        with patch("engine.stealth.resolve_host_ipv4", return_value="93.184.216.34"):
+            with self.assertRaises(ValueError):
+                stealth.get(
+                    "https://loop.example/",
+                    session=fake_session,
+                    apply_delay=False,
+                    allow_redirects=True,
+                )
+
+    def test_hunter_api_uses_params_dict_not_interpolated_url(self):
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.json.return_value = {"data": {"emails": [{"value": "hello@acmeplumbing.com"}]}}
+
+        with patch("engine.extractor.HUNTER_API_KEY", "test_hunter_key"), \
+             patch("engine.extractor.tracker.check_and_increment", return_value=1), \
+             patch("engine.extractor.stealth.get", return_value=fake_resp) as mock_get:
+            emails, override = extractor._query_hunter_api("acmeplumbing.com", "Acme Plumbing", session=MagicMock())
+
+        self.assertEqual(emails, ["hello@acmeplumbing.com"])
+        self.assertIsNone(override)
+        mock_get.assert_called_once()
+        called_url = mock_get.call_args[0][0]
+        called_params = mock_get.call_args.kwargs.get("params")
+        self.assertEqual(called_url, "https://api.hunter.io/v2/domain-search")
+        self.assertEqual(called_params, {"domain": "acmeplumbing.com", "api_key": "test_hunter_key"})
 
 
 if __name__ == "__main__":
