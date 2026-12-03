@@ -12,6 +12,8 @@ with zero live API credits spent:
 7. Pre-scrape domain/place_id dedup + True SQLite UPSERT preserving CRM notes
 """
 
+import io
+import logging
 import os
 import sqlite3
 import tempfile
@@ -36,6 +38,73 @@ class TestSecretRedaction(unittest.TestCase):
         cleaned = app_logger.redact_secrets(msg)
         self.assertNotIn("abc999xyz", cleaned)
         self.assertNotIn("tok_secret_987654", cleaned)
+
+    def test_logger_redacts_fake_hunter_url_and_secrets_across_all_handlers(self):
+        logger_name = "test_redaction_hunter_all_handlers"
+        target_logger = logging.getLogger(logger_name)
+        for existing in list(target_logger.handlers):
+            target_logger.removeHandler(existing)
+            existing.close()
+        target_logger.filters.clear()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = os.path.join(tmpdir, "handler_test.log")
+            stream_buf = io.StringIO()
+
+            file_handler = logging.FileHandler(log_file, encoding="utf-8")
+            file_handler.setLevel(logging.DEBUG)
+            stream_handler = logging.StreamHandler(stream_buf)
+            stream_handler.setLevel(logging.INFO)
+
+            target_logger.setLevel(logging.DEBUG)
+            target_logger.propagate = False
+            target_logger.addHandler(file_handler)
+            target_logger.addHandler(stream_handler)
+
+            # setup_logger() must attach SecretRedactingFilter to EVERY existing handler
+            app_logger.setup_logger(logger_name)
+            for h in target_logger.handlers:
+                self.assertTrue(
+                    any(isinstance(f, app_logger.SecretRedactingFilter) for f in h.filters),
+                    f"Handler {h} missing SecretRedactingFilter",
+                )
+
+            fake_hunter_url = (
+                "https://api.hunter.io/v2/domain-search"
+                "?domain=acmeplumbing.example&api_key=FAKE_HUNTER_KEY_998877"
+            )
+            target_logger.info("Calling %s", fake_hunter_url)
+            target_logger.debug("Fallback apikey=FAKE_APIKEY_1122 key=FAKE_KEY_3344 token=FAKE_TOKEN_5566")
+            target_logger.warning('Header authorization="Bearer FAKE_BEARER_7788" payload={"api_key": "FAKE_JSON_KEY_0011"}')
+            try:
+                raise RuntimeError(f"Request failed for {fake_hunter_url}")
+            except RuntimeError:
+                target_logger.error("Hunter exception raised", exc_info=True)
+
+            for h in list(target_logger.handlers):
+                h.flush()
+                target_logger.removeHandler(h)
+                h.close()
+
+            with open(log_file, "r", encoding="utf-8") as fh:
+                file_output = fh.read()
+            console_output = stream_buf.getvalue()
+
+        for secret in (
+            "FAKE_HUNTER_KEY_998877",
+            "FAKE_APIKEY_1122",
+            "FAKE_KEY_3344",
+            "FAKE_TOKEN_5566",
+            "FAKE_BEARER_7788",
+            "FAKE_JSON_KEY_0011",
+        ):
+            self.assertNotIn(secret, file_output)
+        for info_secret in ("FAKE_HUNTER_KEY_998877", "FAKE_BEARER_7788", "FAKE_JSON_KEY_0011"):
+            self.assertNotIn(info_secret, console_output)
+
+        self.assertIn("domain=acmeplumbing.example", file_output)
+        self.assertIn("api_key=[REDACTED]", file_output)
+        self.assertIn("api_key=[REDACTED]", console_output)
 
 
 class TestDiscoveryAntiGarbage(unittest.TestCase):
