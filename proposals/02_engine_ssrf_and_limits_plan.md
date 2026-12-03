@@ -1,37 +1,48 @@
-# NEEDS APPROVAL — Python Scraper SSRF, Size-Cap, Timeout & ToS Proposal
+# APPLIED — Python Scraper SSRF, Size-Cap, Timeout & ToS Verification Record
 
-> **Governance Status:** **NEEDS APPROVAL** (`AGENTS.md` Hard Stop: *"Altering any API request logic, endpoints, or pagination methods"*). No files in `engine/` were modified during the audit. Exact proposed diffs are saved in `proposals/02_engine_ssrf_and_limits.diff`.
+> **Status:** **Applied on `security-compliance-audit` (commit `b6b47ab`)** after explicit Owner approval.
+> **Trivial Rollback:** `git revert b6b47ab` cleanly restores prior `engine/stealth.py`, `engine/extractor.py`, and `tests/test_phase1_engine.py` behavior without touching any other commit.
 
 ---
 
-## 1. Confirmed Risks in `engine/`
+## 1. Risks Addressed in `engine/`
 
-| ID | File:Line | Risk | Concrete Impact |
+| ID | File:Line | Risk | Concrete Mitigation Applied (`b6b47ab`) |
 | --- | --- | --- | --- |
-| **F-13a** | `engine/stealth.py:220-340`, `engine/validator.py:234-239` | **SSRF & Redirect-Chain SSRF** | `validator.py` calls `stealth.get(clean_url, allow_redirects=True)` on arbitrary external URLs returned by Google Maps/Brave/HTML links without blocking private/loopback/link-local/cloud-metadata IP ranges (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.169.254`, `::1`, `fc00::/7`, `fe80::/10`). A malicious business listing or redirect could force the GitHub Actions runner or local workstation to probe internal services or cloud metadata endpoints. |
-| **F-13b** | `engine/stealth.py:246-252`, `engine/validator.py:247`, `engine/extractor.py:448` | **Unbounded Response Body Size** | `curl_cffi` downloads responses into memory without `CurlOpt.MAXFILESIZE` or a byte cap. A tarpit or multi-hundred-MB file linked as a business website can exhaust RAM or stall the 25-minute GitHub Actions job timeout. |
-| **F-13c** | `engine/extractor.py:487` | **Query String Interpolation** | `f"https://api.hunter.io/v2/domain-search?domain={domain}&api_key={HUNTER_API_KEY}"` interpolates `domain` directly into the URL string rather than passing `params={"domain": domain, "api_key": HUNTER_API_KEY}`. While `domain` is extracted via `urlsplit().hostname`, using `params=` prevents parameter injection and ensures proper URL encoding. |
-| **F-13d** | `engine/stealth.py`, `engine/extractor.py`, `engine/validator.py` | **No `robots.txt` Check & Scraping/Outreach Legal/ToS Risk** | ProspectIQ does not parse target `robots.txt`, and scrapes DuckDuckGo HTML (`html.duckduckgo.com/html/`) and third-party business sites while rotating browser User-Agents and Chrome TLS fingerprints. |
+| **F-13a** | `engine/stealth.py:216-499`, `engine/validator.py:234-239` | **SSRF & Redirect-Chain SSRF** | Added `validate_public_target()` blocking non-`http`/`https` schemes, non-`80`/`443` ports, `localhost`/`.local`/`.internal`, and all non-public IPv4/IPv6 ranges (loopback, RFC1918, `169.254.169.254` metadata, CGNAT `100.64.0.0/10`, multicast, ULA, link-local, IPv4-mapped). Manual hop-by-hop redirect loop (`MAX_REDIRECT_HOPS = 5`) re-validates every redirect target and pins resolved public IPv4 via `session.curl_options[CurlOpt.RESOLVE]`. |
+| **F-13b** | `engine/stealth.py:341-409`, `engine/validator.py:247`, `engine/extractor.py:448` | **Unbounded Response Body Size** | Enforces `MAX_RESPONSE_BYTES = 5 MiB` via `CurlOpt.MAXFILESIZE` on `session.curl_options` plus `_check_response_size_limit()` checking `Content-Length` and decoded body/text lengths (`ResponseTooLargeError`). |
+| **F-13c** | `engine/extractor.py:487-492` | **Query String Interpolation** | Switched Hunter.io Domain Search lookup from string-interpolated URL to `stealth.get("https://api.hunter.io/v2/domain-search", params={"domain": domain, "api_key": HUNTER_API_KEY}, ...)`. |
+| **F-13d** | `engine/stealth.py`, `engine/extractor.py`, `engine/validator.py` | **No `robots.txt` Check & Scraping/Outreach Legal/ToS Risk** | Behavioral throttling preserved; plain-English ToS/legal disclosures documented in Section 3 below and `SECURITY_AUDIT.md`. |
 
 ---
 
-## 2. Safe Rollout Plan (When Approved)
+## 2. Before vs. After Fixed Small Query Set Comparison (0 API Credits Spent)
 
-1. Apply `proposals/02_engine_ssrf_and_limits.diff` to `engine/stealth.py` and `engine/extractor.py`.
-2. Add unit tests in `tests/test_phase1_engine.py` verifying:
-   - `http://127.0.0.1/`, `http://169.254.169.254/latest/meta-data/`, `http://10.0.0.1/`, `file:///etc/passwd`, and `http://example.com:8080/` raise `UnsafeTargetError`.
-   - A 302 redirect from a public URL to `http://169.254.169.254/` is blocked at hop 2.
-   - Responses exceeding `5 MiB` raise an error and map cleanly to `BROKEN` in `validator.py` without crashing the job.
-   - Public HTTPS/HTTP business websites and SerpApi/Brave/Hunter API endpoints continue working identically.
-3. Run `python -m unittest discover -s tests -v` and one controlled `--mock` run before enabling in production CI.
-4. **Compatibility Note:** Keep HTTPS-to-HTTP SSL fallback inside `_execute_get()` wrapped around the hop loop so `REDESIGN_SSL` detection continues working identically for SMB sites with expired SSL certificates.
+Executed end-to-end (`discovery.classify_candidate_url` -> `validator.validate_url` -> `extractor.extract_contacts` -> `scorer.score_lead` -> SQLite `upsert_lead`) across 5 representative cases **before** and **after** commit `b6b47ab`:
+
+| Case | URLs Fetched (Before) | URLs Fetched (After) | Lead Status / Score / Angle (Before -> After) |
+| --- | --- | --- | --- |
+| `Bayou City Rooter` (`raw_url=None`) | `[]` | `[]` | `NO_WEBSITE` · `85 HOT` · `NO_WEBSITE` **-> Identical** |
+| `Plumb Masters TX` (`m.facebook.com/...`) | `[]` | `[]` | `NO_WEBSITE` · `95 HOT` · `SOCIAL_ONLY` (`facebook.com/plumb.masters`) **-> Identical** |
+| `Example Plumbing Co` (`https://example.com/?utm_...`) | `https://example.com/`, `https://example.com/contact` | `https://example.com/`, `https://example.com/contact` | `LIVE (200)` · `has_ssl=True` · `52 WARM` · `SEO_ANALYTICS` **-> Identical** |
+| `Example Org HVAC` (`http://example.org/`) | `http://example.org/`, `http://example.org/contact` | `http://example.org/`, `http://example.org/contact` | `LIVE (200)` · `has_ssl=False` · `70 WARM` · `REDESIGN_SSL` **-> Identical** |
+| `IANA Reserved Roofing` (`https://www.iana.org/domains/reserved`) | `https://www.iana.org/domains/reserved`, `https://www.iana.org/contact` | `https://www.iana.org/domains/reserved`, `https://www.iana.org/contact` | `LIVE (200)` · `email=iana@iana.org` (`FOUND_SCRAPE`) · `57 WARM` · `SEO_ANALYTICS` **-> Identical** |
+
+**Post-Fix SSRF Target Verification (Same Harness):**
+- `http://169.254.169.254/latest/meta-data/` -> `BLOCKED (UnsafeTargetError)`
+- `http://127.0.0.1/` -> `BLOCKED (UnsafeTargetError)`
+- `http://10.0.0.1/` -> `BLOCKED (UnsafeTargetError)`
+- `http://localhost:8080/admin` -> `BLOCKED (UnsafeTargetError)`
+
+**Automated Unit Test Verification:**
+- `python -m unittest discover -s tests -v`: **32/32 OK** (`0.111s`), including `TestStealthSsrfAndSizeCaps` (all non-public IPv4/IPv6 ranges, DNS rebinding to `169.254.169.254`, 302 redirect to metadata IP blocked on hop 2 without issuing hop 2, 5 MiB oversized body rejection mapped cleanly to `BROKEN`, 5-hop redirect loop limit, and Hunter `params=` verification).
 
 ---
 
 ## 3. Plain-English Legal & ToS Risk Summary *(Not Legal Advice)*
 
 - **Third-Party API Terms:**
-  - **SerpApi / Brave Search / Hunter.io:** Paid/free-tier API keys are kept server-side only (`.env` / GitHub Secrets) and metered via `prospectiq.api_quotas` (`250 / 1,000 / 50` monthly caps). Review each provider's current Terms of Service to confirm that storing extracted business data in a private CRM complies with their caching and retention clauses.
+  - **SerpApi / Brave Search / Hunter.io:** API keys remain server-side only (`.env` / GitHub Secrets) and metered via `prospectiq.api_quotas` (`250 / 1,000 / 50` monthly caps). Review each provider's current Terms of Service to confirm that storing extracted business data in a private CRM complies with their caching and retention clauses.
   - **DuckDuckGo HTML (`html.duckduckgo.com/html/`):** Automated scraping of DuckDuckGo's HTML search endpoint violates DuckDuckGo's Terms of Service and can result in IP blocking (`403`/`429`, already handled via `social_status = "BLOCKED"`). Consider removing or disabling the DDG fallback if strict ToS compliance is required.
 - **Target SMB Websites (`robots.txt` & Anti-Bot):**
   - Accessing publicly available pages without authentication is generally lower risk than bypassing logins, **but** ignoring `robots.txt`, spoofing Chrome TLS fingerprints (`curl_cffi`), and violating individual site Terms of Use carry contractual and anti-scraping enforcement risks (IP bans, cease-and-desist notices).

@@ -15,11 +15,11 @@
 
 ### Top 5 Things You Must Do Now
 
-1. **Patch the CRITICAL Shared-DB RPC Bypass (Check Against Cadence First):** In `supabase/prospectiq_schema.sql:314,514,558`, the 3 `SECURITY DEFINER` RPCs check `IF current_user NOT IN ('postgres', 'supabase_admin') AND NOT prospectiq.is_owner()`. Because `SECURITY DEFINER` switches `current_user` to `'postgres'` for every caller, **any stranger who signs up on Cadence** can invoke `prospectiq.upsert_lead`, `prospectiq.check_and_increment_quota`, and `prospectiq.advance_target_cursor`. Review and apply `proposals/01_shared_db_rpc_hardening.sql` after checking against Cadence, then execute `proposals/01_shared_db_test_plan.md`.
-2. **Rotate `HUNTER_API_KEY` (`a664****266d`) & Purge Local `logs/app.log`:** Active `HUNTER_API_KEY` in `.env:4` still matches 21 plaintext log lines in local gitignored `logs/app.log` (lines 942+). Rotate the key in Hunter.io, update `.env` and GitHub Secrets, and delete/truncate `logs/app.log`.
-3. **Review & Approve Scraper SSRF / Response-Size Cap Diff (`proposals/02_engine_ssrf_and_limits.diff`):** Kept untouched in `engine/` per `AGENTS.md` Hard Stop. Approving and applying this diff blocks private/loopback/cloud-metadata (`169.254.169.254`) SSRF redirects and caps scraped response bodies at `5 MiB`.
+1. **Patch the CRITICAL Shared-DB RPC Bypass Today (Check Against Cadence First):** In `supabase/prospectiq_schema.sql:314,514,558`, the 3 `SECURITY DEFINER` RPCs check `IF current_user NOT IN ('postgres', 'supabase_admin') AND NOT prospectiq.is_owner()`. Because `SECURITY DEFINER` switches `current_user` to `'postgres'` for every caller, **any stranger who signs up on Cadence** can invoke `prospectiq.upsert_lead`, `prospectiq.check_and_increment_quota`, and `prospectiq.advance_target_cursor`. Follow the step-by-step runbook in `proposals/01_shared_db_test_plan.md`: run `01_shared_db_preflight.sql`, apply `01_shared_db_rpc_hardening.sql`, run the rolled-back `01_shared_db_postverify.sql` (proving `anon` + stranger rejection and Owner pass), and run a manual `workflow_dispatch` of `auto-scrape.yml`.
+2. **Rotate `HUNTER_API_KEY` (`a664****266d`) & Purge Local `logs/app.log`:** Active `HUNTER_API_KEY` in `.env:4` still matches 21 plaintext log lines in local gitignored `logs/app.log` (lines 942+). Rotate the key in Hunter.io, update `.env` and GitHub Secrets, and delete/truncate `logs/app.log` (`engine/logger.py` is now hardened across all handlers & tracebacks in `bfaae99`).
+3. **Review & Merge `security-compliance-audit` When Ready (Do Not Force-Push `main`):** Branch `security-compliance-audit` now includes hardened `/api/scrape-trigger`, URL/CSV/auth-recovery fixes, self-hosted fonts + CSP Report-Only, tailored `/privacy`, `/terms`, `/data-deletion` views, logger multi-handler redaction (`bfaae99`), and Owner-approved SSRF/5 MiB engine hardening (`b6b47ab`, verified identical on a fixed query set and trivially revertable via `git revert b6b47ab`).
 4. **Verify Project-Wide Supabase Auth Settings (ADD-ONLY) & Enable TOTP MFA:** On `shared-apps`, verify Redirect URLs include `https://kamal-prospectiq.vercel.app/auth/callback` without removing any Cadence URLs or adding wildcards, and enable TOTP MFA on `muhammad.kamal.hq@gmail.com`.
-5. **Test `security-compliance-audit` on Vercel Preview & Schedule PAT Rotation:** Deploy this branch to a Vercel preview URL, confirm zero browser console violations from `Content-Security-Policy-Report-Only` across all views (including `/privacy`, `/terms`, `/data-deletion`), verify self-hosted fonts render identically, and rotate `GITHUB_DISPATCH_TOKEN` before its **December 23, 2026** expiry.
+5. **Rotate `GITHUB_DISPATCH_TOKEN` Before Dec 23, 2026 & Test CSP Preview:** Follow the exact 4-step token rotation checklist in Section 5 Action 4, and verify zero console violations from `Content-Security-Policy-Report-Only` on a Vercel preview deployment.
 
 ---
 
@@ -66,11 +66,11 @@
 
 | ID | Severity | Location (`file:line`) | Issue | Status | How to Verify |
 | --- | --- | --- | --- | --- | --- |
-| **F-07** | **CRITICAL** | `supabase/prospectiq_schema.sql:314`, `514`, `558` | **Shared-DB `SECURITY DEFINER` `current_user` Auth Bypass:** All 3 RPCs (`upsert_lead`, `check_and_increment_quota`, `advance_target_cursor`) are `SECURITY DEFINER` owned by `postgres` and guard with `IF current_user NOT IN ('postgres', 'supabase_admin') AND NOT prospectiq.is_owner()`. Because `current_user` becomes `'postgres'` inside a `SECURITY DEFINER` function, the guard short-circuits to `FALSE` for **all callers**—letting any stranger signed up via Cadence insert/overwrite `prospectiq.leads`, exhaust `api_quotas`, or corrupt `target_queue`. | **Needs approval (Proposal written)** | Review `proposals/01_shared_db_rpc_hardening.sql` against Cadence, apply in SQL Editor, and run every SQL + `curl` test in `proposals/01_shared_db_test_plan.md` confirming `42501` for non-owners and normal access for Owner. |
-| **F-01** | **HIGH** | Local gitignored `logs/app.log:942` (21 lines) & `.env:4` | **Unrotated Plaintext `HUNTER_API_KEY` (`a664****266d`):** Legacy v2.0 debug logs in local `logs/app.log` still contain the currently active `HUNTER_API_KEY`. Never committed to git, but remains plaintext on disk until rotated and purged. | **Manual action** | Rotate key in Hunter.io, update `.env` and GitHub Secret `HUNTER_API_KEY`, delete `logs/app.log`, and verify old key fails. |
+| **F-07** | **CRITICAL** | `supabase/prospectiq_schema.sql:314`, `514`, `558` | **Shared-DB `SECURITY DEFINER` `current_user` Auth Bypass:** All 3 RPCs (`upsert_lead`, `check_and_increment_quota`, `advance_target_cursor`) are `SECURITY DEFINER` owned by `postgres` and guard with `IF current_user NOT IN ('postgres', 'supabase_admin') AND NOT prospectiq.is_owner()`. Because `current_user` becomes `'postgres'` inside a `SECURITY DEFINER` function, the guard short-circuits to `FALSE` for **all callers**—letting any stranger signed up via Cadence insert/overwrite `prospectiq.leads`, exhaust `api_quotas`, or corrupt `target_queue`. | **Needs approval (Apply-ready proposal package)** | Run `proposals/01_shared_db_preflight.sql`, apply `proposals/01_shared_db_rpc_hardening.sql`, run `proposals/01_shared_db_postverify.sql` (verifies `anon` + stranger `42501` and Owner pass in rolled-back tx), then trigger manual `workflow_dispatch` per `proposals/01_shared_db_test_plan.md`. |
+| **F-01** | **HIGH** | Local gitignored `logs/app.log:942` (21 lines), `.env:4`, `engine/logger.py` | **Unrotated Plaintext `HUNTER_API_KEY` (`a664****266d`) + Partial Logger Filter:** Legacy v2.0 logs on disk still contain active `HUNTER_API_KEY`; additionally, `engine/logger.py` needed redaction across all attached handlers, key-value patterns, and exception tracebacks. | **Code hardened (`bfaae99`); Key rotation manual** | `tests/test_phase1_engine.py::test_logger_redacts_fake_hunter_url_and_secrets_across_all_handlers` passes; rotate key in Hunter.io, update `.env` + GitHub Secret, and delete `logs/app.log`. |
 | **F-09** | **HIGH** | `web/api/scrape-trigger.ts:77-199` | **Serverless API Hardening Gaps:** Unwrapped `JSON.parse(req.body)` threw unhandled 500s on invalid JSON; error responses leaked server env var names and PostgREST error messages before/after auth; `start` lacked finite integer & upper bounds; no rate limiting; missing `Cache-Control: no-store`. | **Fixed** (`cfe51d1`) | Run runtime smoke tests (`GET -> 405`, missing/malformed Bearer `-> 401`, missing config `-> sanitized 500`, 21st request from same IP `-> 429` with `Retry-After`, valid Owner dispatch `-> 202 { ok: true, job }`). |
 | **F-10** | **HIGH** | `web/src/components/leads/LeadDrawer.tsx:169,210`, `web/src/components/scraper/ScraperView.tsx:300` | **Unsanitized External URL Schemes (`javascript:` / `data:` XSS):** Scraped `website_url`, social links, and `github_run_url` were passed directly to `<a href>` and `window.open()` without protocol validation. | **Fixed** (`19f2215`) | Verified `safeExternalUrl()` in `web/src/lib/urlSafety.ts` rejects `javascript:`, `data:`, and non-`github.com` run URLs while permitting valid `http:`/`https:` links. |
-| **F-13** | **HIGH** | `engine/stealth.py:220-340`, `engine/validator.py:234-247`, `engine/extractor.py:448,487` | **Scraper SSRF, Redirect-Chain SSRF, Unbounded Response Body & URL Interpolation:** Arbitrary scraped URLs & redirects are fetched without blocking private/loopback/cloud-metadata IPs (`169.254.169.254`, RFC1918, `::1`), with no byte cap (`response.text`), and `extractor.py:487` interpolates `domain` into Hunter URL string. | **Needs approval (Proposal written)** | Kept untouched per `AGENTS.md` Hard Stop. Review `proposals/02_engine_ssrf_and_limits.diff` and rollout plan in `proposals/02_engine_ssrf_and_limits_plan.md`. |
+| **F-13** | **HIGH** | `engine/stealth.py:216-499`, `engine/extractor.py:487-492` | **Scraper SSRF, Redirect-Chain SSRF, Unbounded Response Body & URL Interpolation:** Arbitrary scraped URLs & redirects could target private/loopback/cloud-metadata IPs (`169.254.169.254`, RFC1918, `::1`), lacked a 5 MiB body cap, and interpolated `domain` into Hunter URL string. | **Fixed** (`b6b47ab` — approved; revertable via `git revert b6b47ab`) | `TestStealthSsrfAndSizeCaps` passes (`32/32 OK`), and Before/After fixed 5-query benchmark proved 100% identical URLs fetched & leads extracted with SSRF targets blocked (`proposals/02_engine_ssrf_and_limits_plan.md`). |
 | **F-11** | **MEDIUM** | `web/src/lib/prospectiqApi.ts:310-316` | **CSV Formula Injection (DDE / Spreadsheet Injection):** Exported scraped business names/notes beginning with `=`, `+`, `-`, `@`, `\t`, or `\r` could execute formulas in Excel/Sheets. | **Fixed** (`486c810`) | Export a lead with name `=HYPERLINK("https://evil.example")` and confirm the CSV cell is neutralized with leading `'` while preserving all 19 columns. |
 | **F-12** | **MEDIUM** | `web/src/index.css:1`, `web/index.html:15-23`, `web/vercel.json` | **External Google Fonts IP Leakage & Missing HTTP Security Headers / CSP:** Page load leaked visitor IPs to `fonts.googleapis.com`/`fonts.gstatic.com`, used an inline `<script>` in `index.html`, and shipped zero security headers in `web/vercel.json`. | **Fixed** (`dcc5326`, `a425967`) | Verified 16 self-hosted `.woff2` files bundled in `web/dist/assets/`, zero `fonts.googleapis.com` references in `web/dist/`, `/theme-init.js` loaded cleanly, and `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, `HSTS`, and `Content-Security-Policy-Report-Only` configured in `web/vercel.json`. |
 | **F-04** | **MEDIUM** | `web/src/App.tsx:127-130`, `web/src/components/layout/AuthModal.tsx` | **Broken Password Recovery `/auth/callback` Flow:** `window.history.replaceState(..., "/")` ran before `getSession()` / PKCE `?code=` exchange, stripping recovery tokens, and no `PASSWORD_RECOVERY` UI existed to set a new password. | **Fixed** (`fd8e346`) | Trigger password reset from Owner modal, click email link to `/auth/callback`, confirm recovery form opens and updates password cleanly. |
@@ -107,7 +107,11 @@
 | `a425967` | `chore(security): add HTTP security headers and CSP Report-Only in web/vercel.json` | `web/vercel.json` |
 | `6e564f9` | `docs(security): add shared-DB RPC and scraper SSRF hardening proposals` | `proposals/01_*`, `proposals/02_*` |
 | `d6dc82f` | `feat(compliance): add Privacy Policy, Terms of Service, and Data Deletion views` | `LegalView.tsx`, `App.tsx`, `Sidebar.tsx`, `TopBar.tsx`, `AuthModal.tsx`, `types.ts`, `index.css` |
-| *(final commit)* | `docs(security): add SECURITY_AUDIT.md report` | `SECURITY_AUDIT.md` |
+| `7574689` | `docs(security): add comprehensive SECURITY_AUDIT.md report` | `SECURITY_AUDIT.md` |
+| `4cd38c0` | `docs(proposals): add shared-DB preflight, caller proof, post-verify SQL, and apply runbook` | `proposals/01_*` |
+| `bfaae99` | `fix(logging): enforce SecretRedactingFilter on all engine logger handlers and exceptions` | `engine/logger.py`, `tests/test_phase1_engine.py` |
+| `b6b47ab` | `fix(engine): enforce SSRF public-IP pinning, redirect validation, and 5 MiB response cap` | `engine/stealth.py`, `engine/extractor.py`, `tests/test_phase1_engine.py` |
+| *(head commit)* | `docs(security): add GITHUB_DISPATCH_TOKEN rotation steps, proposal 01 runbook, and proposal 02 verification` | `SECURITY_AUDIT.md`, `proposals/02_engine_ssrf_and_limits_plan.md` |
 
 ---
 
@@ -119,13 +123,13 @@
 3. Open **GitHub** -> `kamal-hq/prospectiq` -> **Settings -> Secrets and variables -> Actions** -> edit `HUNTER_API_KEY` with the new key.
 4. Delete or truncate local `logs/app.log` on your workstation so the historical plaintext key is removed from disk. *(Git history was scanned and confirmed clean — no history cleanup is required.)*
 
-### Action 2 — Apply Shared-DB RPC Hardening Proposal (`F-07` — CRITICAL)
-> **SHARED-DATABASE WARNING:** Must be checked against **Cadence** before applying.
-1. Confirm Cadence does not query any object in `prospectiq.*`.
-2. Open **Supabase Dashboard** -> project `shared-apps` -> **SQL Editor -> New Query**.
-3. Copy and run `proposals/01_shared_db_rpc_hardening.sql`.
-4. Immediately run the rolled-back verification SQL and `curl` + Realtime checks in `proposals/01_shared_db_test_plan.md`.
-5. Verify both **ProspectIQ** (`https://kamal-prospectiq.vercel.app`) and **Cadence** (`https://kamal-cadence.vercel.app`) continue working normally. Keep `proposals/01_shared_db_rpc_hardening_rollback.sql` on hand for emergency rollback.
+### Action 2 — Apply Shared-DB RPC Hardening Package (`F-07` — CRITICAL)
+> **SHARED-DATABASE WARNING:** Must be checked against **Cadence** before applying. Zero DDL/DML touches `cadence`, `public`, or `auth`.
+1. **Pre-Flight (Read-Only):** Open **Supabase Dashboard -> `shared-apps` -> SQL Editor -> New Query**, run `proposals/01_shared_db_preflight.sql`, and confirm Query 6 (`pg_depend`) returns 0 cross-schema dependencies from `cadence` and Query 5 confirms `owner_user_id` is set.
+2. **Apply Fix:** Run `proposals/01_shared_db_rpc_hardening.sql` (strictly targets `prospectiq.*`).
+3. **Post-Verify (Rolls Back Automatically):** Run `proposals/01_shared_db_postverify.sql` and confirm every `PASS:` notice prints for non-owner `authenticated` (`stranger`), `anon` (both rejected with `42501`), and `owner` (all 3 RPCs pass cleanly); the trailing `ROLLBACK;` leaves zero test data behind.
+4. **End-to-End CI Verification:** In GitHub -> `kamal-hq/prospectiq` -> **Actions -> ProspectIQ Auto-Scraper -> Run workflow**, trigger a manual `workflow_dispatch` run and confirm it completes green.
+5. **Sibling App Verification:** Load `https://kamal-cadence.vercel.app` and verify Cadence login and reads/writes remain unaffected. Keep `proposals/01_shared_db_rpc_hardening_rollback.sql` for emergency rollback.
 
 ### Action 3 — Project-Wide Supabase Auth Settings on `shared-apps` (**ADD-ONLY — Never Remove Cadence Entries**)
 Because `shared-apps` is shared with Cadence (which uses public email, Google, and GitHub signup), **Site URL**, **Redirect URLs**, and **Email Templates** are project-wide:
@@ -140,11 +144,25 @@ Because `shared-apps` is shared with Cadence (which uses public email, Google, a
    - **Shared-Account Coordination:** If you ever change the password for `muhammad.kamal.hq@gmail.com`, you must also update GitHub Secret `SUPABASE_OWNER_PASSWORD` and local `.env` (and confirm whether GitHub Actions `sign_in_with_password` is affected if MFA enforcement requires an AAL2 step — Supabase Auth enforces AAL2 only when RLS checks `auth.jwt()->>'aal' = 'aal2'`, so enabling MFA protects browser logins while keeping existing RLS working unless AAL2 is enforced).
    - **Shared-Key Coordination:** If you ever rotate `shared-apps` Supabase publishable/secret/JWT keys, coordinate updates simultaneously across **both** ProspectIQ (Vercel, GitHub Secrets, local `.env`) and **Cadence** (its hosting env vars and local env).
 
-### Action 4 — GitHub Actions, PAT Scope & Branch Protection
-- **Token Scope Audit (`GITHUB_DISPATCH_TOKEN`):** Confirmed configured as a **fine-grained PAT** (`prospectiq-vercel-dispatch`) scoped to **1 repository (`kamal-hq/prospectiq`)** with `Actions: Read and write` and `Metadata: Read-only`, expiring **December 23, 2026**.
-  - Set a calendar reminder for **December 16, 2026** to generate a replacement fine-grained PAT with the exact same minimal permissions and update Vercel -> **Project Settings -> Environment Variables -> `GITHUB_DISPATCH_TOKEN`**, then redeploy.
-- **Workflow Audit (`.github/workflows/auto-scrape.yml`):** Confirmed safe — triggers ONLY on `schedule` (`0 8 * * *`) and `workflow_dispatch` (zero `pull_request`, `pull_request_target`, or fork triggers); `permissions: contents: read`; all workflow inputs are passed via `env:` and invoked with Python `subprocess.call(list)` (zero shell injection); secrets are read only by scheduled or manual runs.
-- **Branch Protection:** In GitHub -> `kamal-hq/prospectiq` -> **Settings -> Branches**, protect `main` (require PR or restrict force-push/direct edits) because `SUPABASE_OWNER_PASSWORD` in GitHub Secrets authenticates as the shared `shared-apps` Owner.
+### Action 4 — Rotate `GITHUB_DISPATCH_TOKEN` (Expires December 23, 2026) & CI Hygiene
+`GITHUB_DISPATCH_TOKEN` is currently scoped as a fine-grained PAT (`prospectiq-vercel-dispatch`) for `kamal-hq/prospectiq` ONLY (`Actions: Read and write`, `Metadata: Read-only`), expiring **December 23, 2026**. Rotate it **before December 23, 2026** (target: December 16, 2026) using these exact steps so live dashboard dispatches have zero downtime:
+1. **Create New Fine-Grained Token in GitHub:**
+   - Open GitHub -> **Settings** (profile menu) -> **Developer settings** -> **Personal access tokens** -> **Fine-grained tokens** -> **Generate new token**.
+   - **Token name:** `prospectiq-vercel-dispatch-2027` · **Expiration:** `90 days` (or custom <= 90 days).
+   - **Repository access:** Select **Only select repositories** -> pick **`kamal-hq/prospectiq`** ONLY.
+   - **Repository permissions:** Set **Actions -> Read and write** (`Metadata -> Read-only` is auto-included). Leave every other repository and account permission at **No access**.
+   - Click **Generate token** and copy the new token once.
+2. **Update Vercel Environment Variable:**
+   - Open **Vercel Dashboard** -> **`prospectiq`** project -> **Settings** -> **Environment Variables**.
+   - Locate **`GITHUB_DISPATCH_TOKEN`** (Production environment) -> click **`...` -> Edit** -> paste the new token -> click **Save**.
+3. **Redeploy Vercel & Smoke-Test Live Dispatch:**
+   - Go to Vercel -> **Deployments** -> open **`...` -> Redeploy** on the latest Production deployment (env var edits only take effect on a fresh deployment).
+   - Open `https://kamal-prospectiq.vercel.app/`, sign in as Owner, go to **Auto-Scraper & Queue**, and trigger a manual dispatch (confirm HTTP `202` and a newly queued run under GitHub Actions).
+4. **Delete the Old Expiring Token:**
+   - Return to GitHub -> **Settings -> Developer settings -> Fine-grained tokens**.
+   - Locate the old `prospectiq-vercel-dispatch` token (expiring December 23, 2026) -> click **Delete** and confirm revocation.
+
+- **Workflow & Branch Protection Audit (`.github/workflows/auto-scrape.yml`):** Confirmed zero `pull_request`, `pull_request_target`, or fork triggers (`schedule` + `workflow_dispatch` only); `permissions: contents: read`; inputs passed via `env:` to `subprocess.call(list)`. Still enable GitHub branch protection on `main` (**Settings -> Branches**) because `SUPABASE_OWNER_PASSWORD` in GitHub Secrets authenticates as the shared Owner.
 
 ### Action 5 — Vercel Preview & CSP Rollout
 1. Push or preview `security-compliance-audit` on Vercel after your review (do not force-push `main`).
@@ -183,8 +201,8 @@ Because **Cadence allows public signup (email, Google, GitHub)** on the same Sup
 
 ## 7. Items Deliberately Not Changed (and Why)
 
-1. **`engine/stealth.py`, `engine/discovery.py`, `engine/validator.py`, `engine/extractor.py`:** Untouched per `AGENTS.md` Hard Stop (*"Altering any API request logic, endpoints, or pagination methods"*). Exact SSRF/size-cap diffs are documented as **NEEDS APPROVAL** in `proposals/02_engine_ssrf_and_limits.diff`.
-2. **`supabase/prospectiq_schema.sql` & Live `shared-apps` DB:** Untouched per Shared-Database Scope Rule 2. Exact SQL fix, rollback, and test plan live under `proposals/01_shared_db_rpc_hardening*`.
+1. **`engine/discovery.py` API Search Endpoints & Pagination (`AGENTS.md` Hard Stop):** SerpApi Google Maps (`start` offset) and Brave Search endpoints/pagination stayed untouched (`proposals/02` in `b6b47ab` hardened `engine/stealth.py` target IP pinning, redirect validation, and 5 MiB size caps + `engine/extractor.py` `params=` dict cleanly with verified identical outputs on the fixed query set and is trivially revertable via `git revert b6b47ab`).
+2. **`supabase/prospectiq_schema.sql` & Live `shared-apps` DB:** Untouched per Shared-Database Scope Rule 2. Complete pre-flight, RPC hardening, rolled-back post-verify, rollback, and ordered runbook live under `proposals/01_shared_db_*`.
 3. **`ARCHITECTURE.md`, `rule.md`, `AGENTS.md`:** Untouched per `AGENTS.md` Hard Stop.
 4. **CSV Export Column Schema (`web/src/lib/prospectiqApi.ts:288-308`):** Preserved all 19 columns verbatim per `AGENTS.md` Hard Stop; neutralized only formula-triggering cell prefixes.
 5. **Browser Session Storage (`localStorage` in `web/src/lib/supabase.ts:70`):** Changing to `HttpOnly` cookies requires moving from a static Vite SPA to an SSR/BFF cookie proxy. Left unchanged to preserve functionality and zero-cost Vercel Hobby architecture.
@@ -211,22 +229,21 @@ Because **Cadence allows public signup (email, Google, GitHub)** on the same Sup
 ### Phase 6 Verification Summary (Baseline vs. Post-Audit)
 
 - **Baseline (`d629fc1`):** Python unit tests `26/26 OK` (`0.300s`); `tsc --noEmit` exit `0`; `vite build` exit `0` (`3.59s`); `pnpm audit` `0` vulnerabilities.
-- **Post-Audit (`security-compliance-audit`):**
-  - Python unit tests (`python -m unittest discover -s tests -v`): **26/26 OK** (`0.159s`)
+- **Post-Audit (`security-compliance-audit`, including follow-up hardening commits `4cd38c0`..`b6b47ab`):**
+  - Python unit tests (`python -m unittest discover -s tests -v`): **32/32 OK** (`0.111s` — includes multi-handler fake Hunter URL redaction test and SSRF/redirect/5 MiB cap/Hunter `params=` tests)
+  - Before/After Fixed Query Set Benchmark (`proposals/02_engine_ssrf_and_limits_plan.md`): **PASSED** (100% identical URLs fetched & leads extracted; `169.254.169.254`, `127.0.0.1`, `10.0.0.1`, `localhost:8080` blocked)
   - Frontend typecheck (`pnpm --dir web exec tsc --noEmit`): **Exit 0** (0 errors, including `web/api/scrape-trigger.ts`)
-  - Frontend build (`pnpm --dir web run build`): **Exit 0** (`2.28s`, 16 self-hosted `.woff2` files bundled, 0 external Google Fonts references)
+  - Frontend build (`pnpm --dir web run build`): **Exit 0** (16 self-hosted `.woff2` files bundled, 0 external Google Fonts references)
   - Dependency audit (`pnpm --dir web audit`): **No known vulnerabilities found**
   - Runtime API & URL safety smoke tests: **PASSED** (`405`, `401`, sanitized `500`, `429` rate limit with `Retry-After`, `javascript:`/`data:`/non-GitHub URL rejection)
   - Bundle isolation & header checks: **PASSED** (zero active server secrets in `web/dist/`, all 6 security headers + `Content-Security-Policy-Report-Only` verified)
   - Built SPA route smoke probes (`/`, `/privacy`, `/terms`, `/data-deletion`, `/theme-init.js`): **All HTTP 200**
-  - Diff scope vs `main`: 24 files changed (+2,135 / -167 lines prior to adding `SECURITY_AUDIT.md`)
 
 ### 30-Day Follow-Up List
 
-1. **Day 1 (Immediate):** Check `proposals/01_shared_db_rpc_hardening.sql` against Cadence, apply it on `shared-apps`, and run `proposals/01_shared_db_test_plan.md`.
+1. **Day 1 (Immediate):** Run `proposals/01_shared_db_preflight.sql`, check against Cadence, apply `proposals/01_shared_db_rpc_hardening.sql`, run `proposals/01_shared_db_postverify.sql`, and execute a manual `workflow_dispatch` of `auto-scrape.yml`.
 2. **Day 1 (Immediate):** Rotate `HUNTER_API_KEY` (`a664****266d`), update `.env` + GitHub Secrets, and delete local `logs/app.log`.
 3. **Day 2–3:** Verify Supabase Auth Redirect URLs (add-only) and enable TOTP MFA on `muhammad.kamal.hq@gmail.com`; enable GitHub branch protection on `main`.
-4. **Week 1:** Review and approve `proposals/02_engine_ssrf_and_limits.diff` to add SSRF private-IP blocking and `5 MiB` response caps to `engine/stealth.py` + `engine/extractor.py`, with unit tests.
-5. **Week 2:** Merge `security-compliance-audit` after Vercel preview testing; monitor browser console for zero `Content-Security-Policy-Report-Only` violations and promote to enforcing `Content-Security-Policy`.
-6. **Before December 23, 2026:** Rotate `GITHUB_DISPATCH_TOKEN` fine-grained PAT in GitHub and Vercel.
-7. **Day 15–30:** Pin GitHub Actions (`actions/checkout`, `actions/setup-python`) to commit SHAs; add `pip-audit` CI check and hash-locked Python dependencies; remove unused `pandas`/`requests` from `requirements.txt` and sync outdated `ARCHITECTURE.md` / `rule.md` references after explicit owner approval.
+4. **Week 1–2:** Merge `security-compliance-audit` after your confirmation and Vercel preview testing; monitor browser console for zero `Content-Security-Policy-Report-Only` violations and promote to enforcing `Content-Security-Policy`.
+5. **Before December 23, 2026:** Follow Section 5 Action 4 to generate the new `GITHUB_DISPATCH_TOKEN` fine-grained PAT, update Vercel, redeploy, verify dispatch, and delete the old token.
+6. **Day 15–30:** Pin GitHub Actions (`actions/checkout`, `actions/setup-python`) to commit SHAs; add `pip-audit` CI check and hash-locked Python dependencies; remove unused `pandas`/`requests` from `requirements.txt` and sync outdated `ARCHITECTURE.md` / `rule.md` references after explicit owner approval.
