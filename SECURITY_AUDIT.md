@@ -111,7 +111,8 @@
 | `4cd38c0` | `docs(proposals): add shared-DB preflight, caller proof, post-verify SQL, and apply runbook` | `proposals/01_*` |
 | `bfaae99` | `fix(logging): enforce SecretRedactingFilter on all engine logger handlers and exceptions` | `engine/logger.py`, `tests/test_phase1_engine.py` |
 | `b6b47ab` | `fix(engine): enforce SSRF public-IP pinning, redirect validation, and 5 MiB response cap` | `engine/stealth.py`, `engine/extractor.py`, `tests/test_phase1_engine.py` |
-| *(head commit)* | `docs(security): add GITHUB_DISPATCH_TOKEN rotation steps, proposal 01 runbook, and proposal 02 verification` | `SECURITY_AUDIT.md`, `proposals/02_engine_ssrf_and_limits_plan.md` |
+| `58164f3` | `docs(security): add GITHUB_DISPATCH_TOKEN rotation steps, proposal 01 runbook, and proposal 02 verification` | `SECURITY_AUDIT.md`, `proposals/02_engine_ssrf_and_limits_plan.md` |
+| *(head commit)* | `fix(proposals): rewrite postverify SQL without temp tables and with single SELECT PASS/FAIL output` | `proposals/01_shared_db_postverify.sql`, `proposals/01_shared_db_test_plan.md`, `SECURITY_AUDIT.md` |
 
 ---
 
@@ -127,7 +128,7 @@
 > **SHARED-DATABASE WARNING:** Must be checked against **Cadence** before applying. Zero DDL/DML touches `cadence`, `public`, or `auth`.
 1. **Pre-Flight (Read-Only):** Open **Supabase Dashboard -> `shared-apps` -> SQL Editor -> New Query**, run `proposals/01_shared_db_preflight.sql`, and confirm Query 6 (`pg_depend`) returns 0 cross-schema dependencies from `cadence` and Query 5 confirms `owner_user_id` is set.
 2. **Apply Fix:** Run `proposals/01_shared_db_rpc_hardening.sql` (strictly targets `prospectiq.*`).
-3. **Post-Verify (Rolls Back Automatically):** Run `proposals/01_shared_db_postverify.sql` and confirm every `PASS:` notice prints for non-owner `authenticated` (`stranger`), `anon` (both rejected with `42501`), and `owner` (all 3 RPCs pass cleanly); the trailing `ROLLBACK;` leaves zero test data behind.
+3. **Post-Verify (Table-Free, Self-Rolling-Back, Single `PASS`/`FAIL` Grid):** Run `proposals/01_shared_db_postverify.sql` (creates zero tables so the Supabase missing-RLS prompt never appears; sub-blocks roll back every write via caught `SQLSTATE 'P0999'`), and confirm the final `SELECT` grid shows `PASS` on every `grants`, `stranger`, `anon`, `owner`, and `cleanup` (`before = after`) row.
 4. **End-to-End CI Verification:** In GitHub -> `kamal-hq/prospectiq` -> **Actions -> ProspectIQ Auto-Scraper -> Run workflow**, trigger a manual `workflow_dispatch` run and confirm it completes green.
 5. **Sibling App Verification:** Load `https://kamal-cadence.vercel.app` and verify Cadence login and reads/writes remain unaffected. Keep `proposals/01_shared_db_rpc_hardening_rollback.sql` for emergency rollback.
 

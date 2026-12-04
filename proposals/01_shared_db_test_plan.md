@@ -43,13 +43,16 @@ ProspectIQ uses **publishable key + Owner email/password JWT login** (`role = 'a
 1. In the SQL Editor, paste and run the entire contents of [`proposals/01_shared_db_rpc_hardening.sql`](01_shared_db_rpc_hardening.sql).
 2. Confirm clean transaction `COMMIT` with zero errors.
 
-### Step 3 — Run Rolled-Back Post-Verify Simulation (`BEGIN; ... ROLLBACK;`)
-1. Paste and run [`proposals/01_shared_db_postverify.sql`](01_shared_db_postverify.sql) in the SQL Editor.
-2. Confirm the `Messages` tab prints **PASS** for every assertion:
-   - `[stranger]`: `is_owner() = FALSE`, 0 rows on all 6 tables, `42501` rejection on `app_config`, `assert_owner_rpc_access()`, `upsert_lead`, `check_and_increment_quota`, and `advance_target_cursor`.
-   - `[anon]`: `42501` rejection on `leads`, `is_owner()`, and all 3 RPCs.
-   - `[owner]`: `is_owner() = TRUE`, plus `upsert_lead`, `check_and_increment_quota`, and `advance_target_cursor` all succeed cleanly.
-3. Because the script ends with `ROLLBACK;`, zero test rows or quota changes persist.
+### Step 3 — Run Table-Free Post-Verify Simulation (`01_shared_db_postverify.sql`)
+1. Paste and run [`proposals/01_shared_db_postverify.sql`](01_shared_db_postverify.sql) in the Supabase SQL Editor.
+   - It creates **zero tables** (no Supabase missing-RLS modal or `42P01` prompt).
+   - Every write-capable sub-block rolls itself back internally via a caught `SQLSTATE 'P0999'` exception even if the SQL Editor auto-commits.
+2. Confirm the final `SELECT` result grid shows `status = 'PASS'` on every row across all 5 groups:
+   - `grants`: `anon_can_run = false`, `search_path` pinned, `assert_owner_rpc_access` revoked from `authenticated`, `owner_user_id` valid.
+   - `stranger` (Cadence public-signup user): `is_owner() = false`, 0 rows across 6 workspace tables, `app_config` denied, table `INSERT`s (`leads`, `scrape_jobs`, `exclusions`) denied, and all RPCs (`assert_owner_rpc_access`, `upsert_lead`, `check_and_increment_quota`, `advance_target_cursor`) rejected (`42501`).
+   - `anon`: table `SELECT`/`INSERT` and all RPC `EXECUTE` calls denied (`42501`).
+   - `owner`: `is_owner() = true`, table `SELECT`/`INSERT` and all 3 RPCs succeed (and roll back).
+   - `cleanup`: `zero rows or cursor mutations left behind` (`before = after` across all 7 `prospectiq.*` tables and `target_queue.next_page_offset`).
 
 ### Step 4 — Manual GitHub Actions `workflow_dispatch` Verification (End-to-End Pipeline Proof)
 1. Open GitHub -> `kamal-hq/prospectiq` -> **Actions** -> **ProspectIQ Auto-Scraper** -> **Run workflow**.
