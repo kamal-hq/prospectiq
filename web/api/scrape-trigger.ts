@@ -278,8 +278,13 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
 
   const cities = parseStringArray(body.cities, 6);
   const niches = parseStringArray(body.niches, 6);
-  const maxResults = parseBoundedInt(body.max_results, 10, 1, 20);
-  const start = parseBoundedInt(body.start, 0, 0, 400);
+  const maxResults = parseBoundedInt(body.max_results, 20, 1, 20);
+  const hasExplicitStart =
+    body.start !== undefined && body.start !== null && body.start !== "";
+  const parsedStart = hasExplicitStart
+    ? parseBoundedInt(body.start, 0, 0, 400)
+    : null;
+  const startInput = hasExplicitStart && parsedStart !== null ? String(parsedStart) : "auto";
 
   if (
     body.mode !== undefined &&
@@ -296,7 +301,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
     return;
   }
 
-  if (maxResults === null || start === null) {
+  if (maxResults === null || (hasExplicitStart && parsedStart === null)) {
     res.status(400).json({ error: "Invalid numeric parameters for max_results or start." });
     return;
   }
@@ -342,7 +347,7 @@ export default async function handler(req: ApiRequest, res: ApiResponse): Promis
           cities: JSON.stringify(cities),
           niches: JSON.stringify(niches),
           max_results: String(maxResults),
-          start: String(start),
+          start: startInput,
           job_id: String(createdJob.id),
           trigger_source: "MANUAL_UI",
         },
