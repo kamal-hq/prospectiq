@@ -18,6 +18,7 @@ import {
   deleteExclusionRule,
   exportLeadsToCsv,
   loadWorkspaceSnapshot,
+  resetTargetQueueCooldown,
   subscribeToWorkspaceRealtime,
   toggleTargetQueueEnabled,
   triggerRemoteScrape,
@@ -350,6 +351,36 @@ export default function App() {
     }
   };
 
+  const handleResetTargetCooldown = async (id: string) => {
+    setQueue((prev) =>
+      prev.map((row) =>
+        row.id === id
+          ? {
+              ...row,
+              enabled: true,
+              cooldown_until: null,
+              exhausted: false,
+              consecutive_low_yield: 0,
+            }
+          : row,
+      ),
+    );
+    if (!isOwner) {
+      showToast("Demo preview cooldown cleared locally");
+      return;
+    }
+    try {
+      await resetTargetQueueCooldown(id);
+      showToast("Cooldown cleared — target active in rotation");
+    } catch (err) {
+      showToast(
+        err instanceof Error
+          ? err.message
+          : "Run proposals/03_adaptive_queue_telemetry.sql first to persist cooldown reset",
+      );
+    }
+  };
+
   const handleAddExclusion = async (type: ExclusionPatternType, value: string) => {
     if (!isOwner) return;
     try {
@@ -441,6 +472,7 @@ export default function App() {
               onDispatch={handleDispatchScrape}
               onToggleTarget={(id, enabled) => void handleToggleTarget(id, enabled)}
               onAddTarget={(city, industry) => void handleAddTarget(city, industry)}
+              onResetTarget={(id) => void handleResetTargetCooldown(id)}
               onRequireAuth={() => setAuthOpen(true)}
             />
           )}

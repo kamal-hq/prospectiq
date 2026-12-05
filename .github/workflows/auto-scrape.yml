@@ -29,12 +29,12 @@ on:
         description: "Max leads per city x niche query"
         type: string
         required: false
-        default: "10"
+        default: "20"
       start:
-        description: "Google Maps pagination offset (e.g. 0, 20, 40)"
+        description: "Google Maps pagination offset (e.g. 0, 20, 40; blank or 'auto' uses adaptive target_queue cursor)"
         type: string
         required: false
-        default: "0"
+        default: ""
       queue_limit:
         description: "Max target_queue rows when running in queue mode"
         type: string
@@ -114,8 +114,8 @@ jobs:
           mode = (os.getenv("INPUT_MODE") or "live").strip().lower()
           cities = (os.getenv("INPUT_CITIES") or "").strip()
           niches = (os.getenv("INPUT_NICHES") or "").strip()
-          max_results = (os.getenv("INPUT_MAX_RESULTS") or "10").strip()
-          start = (os.getenv("INPUT_START") or "0").strip()
+          max_results = (os.getenv("INPUT_MAX_RESULTS") or "20").strip()
+          start = (os.getenv("INPUT_START") or "").strip()
           queue_limit = (os.getenv("INPUT_QUEUE_LIMIT") or "2").strip()
           job_id = (os.getenv("INPUT_JOB_ID") or "").strip()
           trigger = (os.getenv("INPUT_TRIGGER_SOURCE") or "").strip()
@@ -134,7 +134,8 @@ jobs:
                   cmd.append("--live")
               cmd.extend(["--trigger-source", trigger or "MANUAL_UI"])
               cmd.extend(["--max-results", max_results])
-              cmd.extend(["--start", start])
+              if start and start.lower() != "auto":
+                  cmd.extend(["--start", start])
 
               if cities or niches:
                   if cities:

@@ -93,6 +93,13 @@ export interface TargetQueueItem {
   max_results_per_run: number;
   last_scraped_at: string | null;
   total_leads_found: number;
+  last_discovered_count?: number;
+  last_inserted_count?: number;
+  last_duplicate_count?: number;
+  last_duplicate_rate?: number | null;
+  consecutive_low_yield?: number;
+  cooldown_until?: string | null;
+  exhausted?: boolean;
 }
 
 export type ApiProvider = "serpapi" | "brave" | "hunter";

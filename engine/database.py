@@ -11,14 +11,14 @@ This module is the ONLY place authorized to execute database read/write operatio
 """
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import importlib
 import json
 import os
 import sqlite3
 import sys
 import urllib.parse
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from engine import config
 from engine.logger import setup_logger
@@ -966,26 +966,232 @@ def finish_scrape_job(
         log.error(f"Failed to finalize scrape_job {job_id}: {exc}")
 
 
+HIGH_DUP_RATE_THRESHOLD = 0.80
+LOW_NEW_LEADS_THRESHOLD = 1
+CONSECUTIVE_LOW_YIELD_LIMIT = 2
+COOLDOWN_DAYS_HIGH_DUP = 14
+COOLDOWN_DAYS_EXHAUSTED = 30
+MAX_PRIORITY = 10
+MIN_PRIORITY = 1
+
+
+def _parse_utc_timestamp(value: Any) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime, or None."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    try:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def is_target_cooled_down(
+    row: Dict[str, Any],
+    now: Optional[datetime] = None,
+) -> Tuple[bool, str]:
+    """Return `(True, reason)` if a target_queue row is currently exhausted or in cooldown."""
+    current_now = now or datetime.now(timezone.utc)
+    cooldown_dt = _parse_utc_timestamp(row.get("cooldown_until"))
+    if bool(row.get("exhausted")):
+        if cooldown_dt is None or cooldown_dt > current_now:
+            return True, "exhausted"
+    if cooldown_dt is not None and cooldown_dt > current_now:
+        return True, "cooldown"
+    return False, ""
+
+
+def compute_target_yield_update(
+    current_row: Dict[str, Any],
+    discovered: int,
+    inserted: int,
+    updated: int,
+    duplicates: int,
+    requested_max: int = 20,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """
+    Compute adaptive duplicate-yield telemetry, cooldown state, priority adjustment,
+    and next page step for a `(city, industry)` query after execution.
+    """
+    current_now = now or datetime.now(timezone.utc)
+    disc = max(0, int(discovered))
+    ins = max(0, int(inserted))
+    upd = max(0, int(updated))
+    dups = max(0, int(duplicates))
+    _ = (upd, requested_max)
+
+    prev_streak = int(current_row.get("consecutive_low_yield") or 0)
+    current_priority = int(current_row.get("priority") or 5)
+    dup_rate = round(dups / disc, 4) if disc > 0 else 1.0
+
+    # End-of-results exhaustion: empty Maps page or tiny tail page of 100% duplicates.
+    # Single productive leads (e.g. discovered=1, inserted=1) do NOT mark exhausted.
+    exhausted = (disc == 0) or (disc < 3 and dups == disc)
+    is_low_yield = exhausted or (
+        disc > 0 and (dup_rate >= HIGH_DUP_RATE_THRESHOLD or ins <= LOW_NEW_LEADS_THRESHOLD)
+    )
+
+    if is_low_yield:
+        consecutive_low_yield = prev_streak + 1
+    elif ins >= 2 and dup_rate < HIGH_DUP_RATE_THRESHOLD:
+        consecutive_low_yield = 0
+    else:
+        consecutive_low_yield = prev_streak
+
+    cooldown_until: Optional[str] = None
+    next_priority = current_priority
+
+    if exhausted:
+        cooldown_until = (current_now + timedelta(days=COOLDOWN_DAYS_EXHAUSTED)).isoformat()
+        next_priority = min(MAX_PRIORITY, current_priority + 3)
+    elif consecutive_low_yield >= CONSECUTIVE_LOW_YIELD_LIMIT:
+        cooldown_until = (current_now + timedelta(days=COOLDOWN_DAYS_HIGH_DUP)).isoformat()
+        next_priority = min(MAX_PRIORITY, current_priority + 2)
+    elif dup_rate <= 0.30 and ins >= 3:
+        cooldown_until = None
+        exhausted = False
+        next_priority = max(MIN_PRIORITY, current_priority - 1)
+    else:
+        cooldown_until = None
+        exhausted = False
+
+    page_step = 20 if (disc > 0 and not exhausted) else 0
+
+    return {
+        "last_discovered_count": disc,
+        "last_inserted_count": ins,
+        "last_duplicate_count": dups,
+        "last_duplicate_rate": dup_rate,
+        "consecutive_low_yield": consecutive_low_yield,
+        "cooldown_until": cooldown_until,
+        "exhausted": exhausted,
+        "priority": next_priority,
+        "page_step": page_step,
+    }
+
+
+def rank_target_queue(
+    rows: List[Dict[str, Any]],
+    limit: int = 2,
+    now: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Filter out cooled-down/exhausted targets and rank remaining enabled targets by
+    novelty (never scraped & lowest duplicate rate first), priority, and staleness.
+    """
+    current_now = now or datetime.now(timezone.utc)
+    eligible = [row for row in rows if not is_target_cooled_down(row, current_now)[0]]
+
+    def _sort_key(row: Dict[str, Any]) -> Tuple[int, int, int, str]:
+        streak_penalty = 1 if int(row.get("consecutive_low_yield") or 0) >= 1 else 0
+        last_scraped = row.get("last_scraped_at")
+        raw_dup_rate = row.get("last_duplicate_rate")
+        if last_scraped is None:
+            novelty_bucket = 0
+        else:
+            dup_rate = float(raw_dup_rate) if raw_dup_rate is not None else 0.0
+            if dup_rate <= 0.35:
+                novelty_bucket = 1
+            elif dup_rate < HIGH_DUP_RATE_THRESHOLD:
+                novelty_bucket = 2
+            else:
+                novelty_bucket = 3
+        priority = int(row.get("priority") or 5)
+        last_ts = str(last_scraped or "")
+        return (streak_penalty, novelty_bucket, priority, last_ts)
+
+    return sorted(eligible, key=_sort_key)[: max(0, int(limit))]
+
+
 def fetch_next_targets(limit: int = 2) -> List[Dict[str, Any]]:
     """
-    Fetch the next `limit` enabled rows from `prospectiq.target_queue` using fair
-    round-robin ordering: stalest / never-scraped targets first (`last_scraped_at ASC
-    NULLS FIRST`), breaking ties by `priority ASC` so every enabled market rotates.
+    Fetch the next `limit` enabled rows from `prospectiq.target_queue`, filtering out
+    cooled-down/exhausted rows and ranking high-novelty markets ahead of high-duplicate ones.
     """
     if not is_cloud_enabled():
         return []
 
     schema = get_supabase_schema_client()
+    candidate_limit = max(int(limit) * 5, 25)
     resp = (
         schema.table("target_queue")
         .select("*")
         .eq("enabled", True)
         .order("last_scraped_at", desc=False, nullsfirst=True)
         .order("priority", desc=False)
-        .limit(limit)
+        .limit(candidate_limit)
         .execute()
     )
-    return list(resp.data or [])
+    return rank_target_queue(list(resp.data or []), limit=limit)
+
+
+def get_or_create_target_queue_row(
+    city: str,
+    industry: str,
+    max_results_per_run: int = 20,
+) -> Optional[Dict[str, Any]]:
+    """
+    Look up `(city, industry)` in `prospectiq.target_queue` (or auto-register it at
+    `next_page_offset=0`) so even manual runs persist and advance pagination cursors.
+    """
+    clean_city = (city or "").strip()
+    clean_industry = (industry or "").strip()
+    if not clean_city or not clean_industry or not is_cloud_enabled():
+        return None
+
+    try:
+        schema = get_supabase_schema_client()
+        existing = (
+            schema.table("target_queue")
+            .select("*")
+            .ilike("city", clean_city)
+            .ilike("industry", clean_industry)
+            .limit(1)
+            .execute()
+        )
+        if existing.data:
+            return dict(existing.data[0])
+
+        inserted = (
+            schema.table("target_queue")
+            .upsert(
+                {
+                    "city": clean_city,
+                    "industry": clean_industry,
+                    "enabled": True,
+                    "priority": 5,
+                    "next_page_offset": 0,
+                    "max_results_per_run": max(1, int(max_results_per_run)),
+                },
+                on_conflict="city,industry",
+            )
+            .execute()
+        )
+        if inserted.data:
+            return dict(inserted.data[0])
+
+        refetch = (
+            schema.table("target_queue")
+            .select("*")
+            .ilike("city", clean_city)
+            .ilike("industry", clean_industry)
+            .limit(1)
+            .execute()
+        )
+        return dict(refetch.data[0]) if refetch.data else None
+    except Exception as exc:
+        log.warning(
+            f"Non-fatal target_queue lookup/create failure for '{clean_industry}' in '{clean_city}': {exc}"
+        )
+        return None
 
 
 def advance_target_cursor(
@@ -1009,6 +1215,68 @@ def advance_target_cursor(
     log.info(
         f"Advanced target_queue cursor {target_id}: +{page_step} offset, +{leads_found} leads."
     )
+
+
+def record_target_yield(
+    target_id: Optional[str],
+    discovered: int,
+    inserted: int,
+    updated: int,
+    duplicates: int,
+    requested_max: int = 20,
+    current_row: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Persist adaptive per-target yield telemetry (`last_duplicate_rate`, cooldown,
+    exhaustion, priority) to Supabase, degrading gracefully if the schema migration
+    has not been applied yet.
+    """
+    decision = compute_target_yield_update(
+        current_row=current_row or {},
+        discovered=discovered,
+        inserted=inserted,
+        updated=updated,
+        duplicates=duplicates,
+        requested_max=requested_max,
+    )
+    if not target_id or not is_cloud_enabled():
+        return decision
+
+    try:
+        schema = get_supabase_schema_client()
+        try:
+            schema.rpc(
+                "record_target_yield",
+                {
+                    "p_target_id": target_id,
+                    "p_discovered": decision["last_discovered_count"],
+                    "p_inserted": decision["last_inserted_count"],
+                    "p_duplicates": decision["last_duplicate_count"],
+                    "p_duplicate_rate": decision["last_duplicate_rate"],
+                    "p_consecutive_low_yield": decision["consecutive_low_yield"],
+                    "p_cooldown_until": decision["cooldown_until"],
+                    "p_exhausted": decision["exhausted"],
+                    "p_priority": decision["priority"],
+                },
+            ).execute()
+        except Exception:
+            update_payload = {
+                "last_discovered_count": decision["last_discovered_count"],
+                "last_inserted_count": decision["last_inserted_count"],
+                "last_duplicate_count": decision["last_duplicate_count"],
+                "last_duplicate_rate": decision["last_duplicate_rate"],
+                "consecutive_low_yield": decision["consecutive_low_yield"],
+                "cooldown_until": decision["cooldown_until"],
+                "exhausted": decision["exhausted"],
+                "priority": decision["priority"],
+            }
+            schema.table("target_queue").update(update_payload).eq("id", target_id).execute()
+    except Exception as exc:
+        log.info(
+            f"Target yield telemetry not persisted for {target_id} (optional SQL migration pending?): {exc}"
+        )
+
+    return decision
 
 
 def get_dynamic_exclusions() -> Dict[str, List[str]]:
