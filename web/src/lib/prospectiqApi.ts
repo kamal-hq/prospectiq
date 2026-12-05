@@ -165,10 +165,24 @@ export async function toggleTargetQueueEnabled(id: string, enabled: boolean): Pr
   if (error) throw error;
 }
 
+export async function resetTargetQueueCooldown(id: string): Promise<void> {
+  const supabase = getSupabaseClient();
+  const { error } = await supabase
+    .from("target_queue")
+    .update({
+      cooldown_until: null,
+      exhausted: false,
+      consecutive_low_yield: 0,
+      enabled: true,
+    })
+    .eq("id", id);
+  if (error) throw error;
+}
+
 export async function addTargetQueueItem(
   city: string,
   industry: string,
-  maxResultsPerRun = 10,
+  maxResultsPerRun = 20,
 ): Promise<TargetQueueItem> {
   const supabase = getSupabaseClient();
   const { data, error } = await supabase
