@@ -236,14 +236,19 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--max-results",
         type=int,
-        default=10,
-        help="Maximum leads to fetch per city x niche query (default: 10)",
+        default=20,
+        help="Maximum leads to fetch per city x niche query (default: 20)",
     )
     parser.add_argument(
         "--start",
         type=int,
-        default=0,
-        help="Google Maps pagination offset (e.g. 0, 20, 40) to avoid re-fetching page 1",
+        default=None,
+        help="Optional explicit Google Maps offset override; omit to use adaptive target_queue cursor",
+    )
+    parser.add_argument(
+        "--force-saturated",
+        action="store_true",
+        help="Bypass adaptive cooldown/exhaustion guard and force scraping saturated targets",
     )
     parser.add_argument(
         "--queue",
@@ -275,14 +280,21 @@ def _collect_live_candidates(
     args: argparse.Namespace,
     cities: List[str],
     niches: List[str],
-) -> Tuple[List[RawCandidate], List[Tuple[str, int]], List[str], List[str], List[str]]:
+) -> Tuple[
+    List[RawCandidate],
+    List[Dict[str, Any]],
+    List[str],
+    List[str],
+    List[str],
+    List[Optional[str]],
+]:
     """
     Execute live discovery either from Supabase `target_queue` (`--queue`) or explicit
-    `cities x niches`, returning:
-      (candidates, queue_advances[(target_id, found_count)], resolved_cities, resolved_niches, errors)
+    `cities x niches` with adaptive auto-cursor lookup and cooldown protection.
     """
     candidates: List[RawCandidate] = []
-    queue_advances: List[Tuple[str, int]] = []
+    candidate_target_ids: List[Optional[str]] = []
+    query_records: List[Dict[str, Any]] = []
     errors: List[str] = []
 
     if args.queue:
@@ -291,8 +303,8 @@ def _collect_live_candidates(
         else:
             targets = database.fetch_next_targets(limit=args.queue_limit)
             if not targets:
-                log.info("No enabled rows found in prospectiq.target_queue.")
-                return [], [], [], [], []
+                log.info("No eligible (active, non-cooled-down) rows found in prospectiq.target_queue.")
+                return [], [], [], [], [], []
 
             resolved_cities = [str(t["city"]) for t in targets]
             resolved_niches = [str(t["industry"]) for t in targets]
@@ -313,34 +325,84 @@ def _collect_live_candidates(
                         start=t_offset,
                     )
                     candidates.extend(discovered)
-                    queue_advances.append((t_id, len(discovered)))
+                    candidate_target_ids.extend([t_id] * len(discovered))
+                    query_records.append(
+                        {
+                            "target_id": t_id,
+                            "city": t_city,
+                            "industry": t_niche,
+                            "requested_max": t_max,
+                            "start_offset": t_offset,
+                            "discovered_count": len(discovered),
+                            "current_row": dict(target),
+                        }
+                    )
                 except Exception as exc:
                     msg = f"Discovery error for queued {t_niche} in {t_city}: {exc}"
                     log.error(msg)
                     errors.append(msg)
-            return candidates, queue_advances, resolved_cities, resolved_niches, errors
+            return candidates, query_records, resolved_cities, resolved_niches, errors, candidate_target_ids
 
+    start_label = "auto" if args.start is None else str(args.start)
     print(
         f"{Fore.GREEN}[MODE] Running in LIVE DISCOVERY MODE across "
         f"{len(cities)} cities x {len(niches)} niches "
-        f"(max={args.max_results}, start={args.start}).{Style.RESET_ALL}"
+        f"(max={args.max_results}, start={start_label}).{Style.RESET_ALL}"
     )
+    use_auto_cursor = args.start is None and database.is_cloud_enabled()
+    force_saturated = bool(getattr(args, "force_saturated", False))
+
     for city in cities:
         for niche in niches:
+            target_id: Optional[str] = None
+            target_row: Dict[str, Any] = {}
+            query_start = 0 if args.start is None else int(args.start)
+
+            if use_auto_cursor:
+                fetched_row = database.get_or_create_target_queue_row(
+                    city=city,
+                    industry=niche,
+                    max_results_per_run=args.max_results,
+                )
+                if fetched_row:
+                    target_row = dict(fetched_row)
+                    target_id = str(fetched_row["id"]) if fetched_row.get("id") else None
+                    cooled_down, reason = database.is_target_cooled_down(fetched_row)
+                    if cooled_down and not force_saturated:
+                        log.warning(
+                            f"Skipping saturated/cooled-down query '{niche}' in '{city}' "
+                            f"(reason={reason}) to preserve SerpApi quota."
+                        )
+                        continue
+                    query_start = int(fetched_row.get("next_page_offset") or 0)
+
             try:
                 discovered = discovery.discover_leads(
                     city=city,
                     industry=niche,
                     max_results=args.max_results,
-                    start=args.start,
+                    start=query_start,
                 )
                 candidates.extend(discovered)
+                candidate_target_ids.extend([target_id] * len(discovered))
+                if target_id:
+                    query_records.append(
+                        {
+                            "target_id": target_id,
+                            "city": city,
+                            "industry": niche,
+                            "requested_max": args.max_results,
+                            "start_offset": query_start,
+                            "discovered_count": len(discovered),
+                            "current_row": target_row,
+                        }
+                    )
             except Exception as exc:
                 msg = f"Discovery error for {niche} in {city}: {exc}"
                 log.error(msg)
                 errors.append(msg)
 
-    return candidates, queue_advances, cities, niches, errors
+    return candidates, query_records, cities, niches, errors, candidate_target_ids
 
 
 def main(argv: Optional[List[str]] = None) -> None:
@@ -394,7 +456,8 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     start_time = time.time()
     candidates: List[RawCandidate] = []
-    queue_advances: List[Tuple[str, int]] = []
+    candidate_target_ids: List[Optional[str]] = []
+    query_records: List[Dict[str, Any]] = []
     errors: List[str] = []
     job_id: Optional[str] = None
     final_status = "COMPLETED"
@@ -402,6 +465,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     try:
         if not args.live:
             candidates = _build_mock_candidates()
+            candidate_target_ids = [None] * len(candidates)
             job_cities = sorted({c.city for c in candidates})
             job_niches = sorted({c.industry for c in candidates})
             print(
@@ -417,7 +481,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     job_id=args.job_id,
                 )
         else:
-            candidates, queue_advances, job_cities, job_niches, errors = _collect_live_candidates(
+            candidates, query_records, job_cities, job_niches, errors, candidate_target_ids = _collect_live_candidates(
                 args, cities, niches
             )
             if database.is_cloud_enabled():
@@ -430,6 +494,17 @@ def main(argv: Optional[List[str]] = None) -> None:
                     job_id=args.job_id,
                 )
 
+        per_target_stats: Dict[str, Dict[str, int]] = {
+            str(rec["target_id"]): {
+                "discovered": int(rec["discovered_count"]),
+                "inserted": 0,
+                "updated": 0,
+                "duplicates": 0,
+            }
+            for rec in query_records
+            if rec.get("target_id")
+        }
+
         total_candidates = len(candidates)
         summary["leads_discovered"] = total_candidates
         database.update_scrape_job_progress(job_id, summary)
@@ -438,6 +513,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         )
 
         for idx, candidate in enumerate(candidates, start=1):
+            cand_target_id = (
+                candidate_target_ids[idx - 1]
+                if (idx - 1) < len(candidate_target_ids)
+                else None
+            )
             render_progress_bar(idx, total_candidates, candidate.business_name)
 
             # 1. Pre-Scrape Deduplication across place_id, (name, city), AND root_domain
@@ -451,6 +531,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                     f"Pre-scrape duplicate skipped: '{candidate.business_name}' in '{candidate.city}'."
                 )
                 summary["skipped_duplicates"] += 1
+                if cand_target_id and cand_target_id in per_target_stats:
+                    per_target_stats[cand_target_id]["duplicates"] += 1
                 database.update_scrape_job_progress(job_id, summary)
                 continue
 
@@ -535,21 +617,64 @@ def main(argv: Optional[List[str]] = None) -> None:
             outcome = database.upsert_lead_with_status(lead, scrape_job_id=job_id)
             if outcome == "inserted":
                 summary["leads_inserted"] += 1
+                if cand_target_id and cand_target_id in per_target_stats:
+                    per_target_stats[cand_target_id]["inserted"] += 1
             elif outcome == "updated":
                 summary["leads_updated"] += 1
+                if cand_target_id and cand_target_id in per_target_stats:
+                    per_target_stats[cand_target_id]["updated"] += 1
             else:
                 summary["skipped_duplicates"] += 1
+                if cand_target_id and cand_target_id in per_target_stats:
+                    per_target_stats[cand_target_id]["duplicates"] += 1
 
             database.update_scrape_job_progress(job_id, summary)
 
-        # Advance pagination cursors for processed target_queue rows
-        for target_id, found_count in queue_advances:
+        # Advance pagination cursors and record adaptive yield telemetry per target
+        for rec in query_records:
+            target_id = str(rec.get("target_id") or "")
+            if not target_id:
+                continue
+            tstats = per_target_stats.get(
+                target_id,
+                {
+                    "discovered": int(rec.get("discovered_count") or 0),
+                    "inserted": 0,
+                    "updated": 0,
+                    "duplicates": 0,
+                },
+            )
+            yield_decision = database.compute_target_yield_update(
+                current_row=rec.get("current_row") or {},
+                discovered=tstats["discovered"],
+                inserted=tstats["inserted"],
+                updated=tstats["updated"],
+                duplicates=tstats["duplicates"],
+                requested_max=int(rec.get("requested_max") or args.max_results),
+            )
             try:
-                database.advance_target_cursor(target_id, leads_found=found_count, page_step=20)
+                database.advance_target_cursor(
+                    target_id,
+                    leads_found=tstats["discovered"],
+                    page_step=int(yield_decision["page_step"]),
+                )
             except Exception as exc:
                 msg = f"Failed advancing target_queue cursor {target_id}: {exc}"
                 log.error(msg)
                 errors.append(msg)
+
+            try:
+                database.record_target_yield(
+                    target_id=target_id,
+                    discovered=tstats["discovered"],
+                    inserted=tstats["inserted"],
+                    updated=tstats["updated"],
+                    duplicates=tstats["duplicates"],
+                    requested_max=int(rec.get("requested_max") or args.max_results),
+                    current_row=rec.get("current_row"),
+                )
+            except Exception as exc:
+                log.warning(f"Non-fatal failure recording target yield for {target_id}: {exc}")
 
         if errors or summary["quota_exhausted"] > 0:
             final_status = "PARTIAL"
