@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { BusinessLead, OutreachStatus } from "@/lib/types";
+import { safeExternalUrl } from "@/lib/urlSafety";
 
 interface LeadDrawerProps {
   lead: BusinessLead | null;
@@ -62,12 +63,15 @@ export default function LeadDrawer({
     [Activity, "Analytics", lead.has_analytics ? "Detected" : "Missing"],
   ] as const;
 
-  const socials = [
-    ["Facebook", lead.facebook],
-    ["Instagram", lead.instagram],
-    ["LinkedIn", lead.linkedin],
-    ["X / Twitter", lead.twitter],
-  ].filter((entry): entry is [string, string] => Boolean(entry[1]));
+  const safeWebsiteUrl = safeExternalUrl(lead.website_url);
+
+  const rawSocials: [string, string | null][] = [
+    ["Facebook", safeExternalUrl(lead.facebook)],
+    ["Instagram", safeExternalUrl(lead.instagram)],
+    ["LinkedIn", safeExternalUrl(lead.linkedin)],
+    ["X / Twitter", safeExternalUrl(lead.twitter)],
+  ];
+  const socials = rawSocials.filter((entry): entry is [string, string] => Boolean(entry[1]));
 
   return (
     <div className="drawer-backdrop" onMouseDown={onClose}>
@@ -204,10 +208,10 @@ export default function LeadDrawer({
 
         <footer className="drawer-footer">
           <button
-            disabled={!lead.website_url}
+            disabled={!safeWebsiteUrl}
             onClick={() =>
-              lead.website_url &&
-              window.open(lead.website_url, "_blank", "noopener,noreferrer")
+              safeWebsiteUrl &&
+              window.open(safeWebsiteUrl, "_blank", "noopener,noreferrer")
             }
           >
             <ExternalLink size={15} />

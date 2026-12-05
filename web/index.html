@@ -12,15 +12,7 @@
     <link rel="icon" type="image/png" href="/favicon.png" />
     <link rel="apple-touch-icon" href="/favicon.png" />
     <title>ProspectIQ — Agency Lead Intelligence</title>
-    <script>
-      (function () {
-        try {
-          var saved = localStorage.getItem("prospectiq-theme");
-          var theme = saved === "light" || saved === "dark" ? saved : "light";
-          document.documentElement.setAttribute("data-theme", theme);
-        } catch (e) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

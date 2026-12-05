@@ -308,11 +308,14 @@ export function exportLeadsToCsv(leads: BusinessLead[], filenamePrefix = "prospe
   ];
 
   const escapeCell = (value: unknown): string => {
-    const str = value === null || value === undefined ? "" : String(value);
-    if (/[",\n\r]/.test(str)) {
-      return `"${str.replace(/"/g, '""')}"`;
+    const raw = value === null || value === undefined ? "" : String(value);
+    // Neutralize spreadsheet formula injection (DDE / Excel / Sheets) on scraped/user text
+    const trimmedStart = raw.replace(/^[\s]+/, "");
+    const safe = /^[=+\-@\t\r]/.test(trimmedStart) ? `'${raw}` : raw;
+    if (/[",\n\r]/.test(safe)) {
+      return `"${safe.replace(/"/g, '""')}"`;
     }
-    return str;
+    return safe;
   };
 
   const rows = leads.map((lead) =>

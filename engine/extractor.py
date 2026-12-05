@@ -484,8 +484,12 @@ def _query_hunter_api(
         return [], None
 
     try:
-        api_url = f"https://api.hunter.io/v2/domain-search?domain={domain}&api_key={HUNTER_API_KEY}"
-        response = stealth.get(api_url, session=session, apply_delay=False)
+        response = stealth.get(
+            "https://api.hunter.io/v2/domain-search",
+            params={"domain": domain, "api_key": HUNTER_API_KEY},
+            session=session,
+            apply_delay=False,
+        )
 
         if response.status_code == 429:
             log.warning("Hunter.io returned HTTP 429 (Quota/Rate limit).")

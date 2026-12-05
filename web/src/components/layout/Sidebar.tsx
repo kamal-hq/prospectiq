@@ -1,5 +1,5 @@
 import { BarChart3, Bot, ChevronLeft, Command, LogOut, Radar, Settings2, UserRound } from "lucide-react";
-import type { View } from "@/lib/types";
+import type { LegalTab, View } from "@/lib/types";
 
 interface SidebarProps {
   view: View;
@@ -11,6 +11,7 @@ interface SidebarProps {
   hotCount: number;
   hasRunningJob: boolean;
   onAuthAction: () => void;
+  onOpenLegal: (tab: LegalTab) => void;
 }
 
 export default function Sidebar({
@@ -23,6 +24,7 @@ export default function Sidebar({
   hotCount,
   hasRunningJob,
   onAuthAction,
+  onOpenLegal,
 }: SidebarProps) {
   const items: { id: View; label: string; icon: typeof Command; badge?: string }[] = [
     { id: "dashboard", label: "Command Center", icon: Command },
@@ -94,6 +96,21 @@ export default function Sidebar({
             </div>
           )}
         </button>
+        {!collapsed && (
+          <div className="sidebar-legal">
+            <button type="button" onClick={() => onOpenLegal("privacy")}>
+              Privacy
+            </button>
+            <span>·</span>
+            <button type="button" onClick={() => onOpenLegal("terms")}>
+              Terms
+            </button>
+            <span>·</span>
+            <button type="button" onClick={() => onOpenLegal("data-deletion")}>
+              Deletion
+            </button>
+          </div>
+        )}
         <button className="collapse-button" onClick={() => setCollapsed(!collapsed)}>
           <ChevronLeft size={16} />
           <span>{!collapsed && "Collapse"}</span>

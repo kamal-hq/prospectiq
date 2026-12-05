@@ -11,8 +11,12 @@ v3.0 Upgrades:
   into libcurl via CurlOpt.RESOLVE on curl (6) host resolution errors, plus
   www./bare-domain DNS fallback.
 - Coherent Sec-Ch-Ua-Platform headers matching the chosen User-Agent OS.
+- SSRF guard & response size cap (`proposals/02`): validates every URL & redirect hop
+  against private/loopback/link-local/metadata IP ranges, pins resolved IPv4 via
+  CurlOpt.RESOLVE, and enforces a 5 MiB response body ceiling.
 """
 
+import ipaddress
 import logging
 import random
 import socket
@@ -64,6 +68,42 @@ except Exception:
 
 # In-memory DNS cache to avoid redundant lookups within a run
 _DNS_IP_CACHE: Dict[str, Optional[str]] = {}
+
+# SSRF & Resource Exhaustion Caps (proposals/02)
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB per HTTP response
+MAX_REDIRECT_HOPS = 5
+ALLOWED_SCHEMES = ("http", "https")
+ALLOWED_PORTS = (None, 80, 443)
+
+
+class UnsafeTargetError(ValueError):
+    """Raised when a target URL resolves to a non-public IP or disallowed scheme/port."""
+
+
+class ResponseTooLargeError(ValueError):
+    """Raised when an HTTP response exceeds MAX_RESPONSE_BYTES."""
+
+
+def _is_public_ip(ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> bool:
+    """
+    Return True ONLY when an IP address is globally routable on the public internet.
+    Explicitly rejects loopback, RFC1918 private, link-local (169.254.169.254 metadata),
+    CGNAT (100.64.0.0/10), multicast (224.0.0.0/4 — note ipaddress.is_global is True for
+    multicast!), reserved, unspecified, and IPv4-mapped non-public addresses.
+    """
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if mapped is not None:
+        ip_obj = mapped
+
+    return bool(
+        ip_obj.is_global
+        and not ip_obj.is_private
+        and not ip_obj.is_loopback
+        and not ip_obj.is_link_local
+        and not ip_obj.is_multicast
+        and not ip_obj.is_reserved
+        and not ip_obj.is_unspecified
+    )
 
 
 def human_delay(mode: str = "request", min_bound: float = 1.0, max_bound: float = 12.0) -> float:
@@ -180,6 +220,60 @@ def resolve_host_ipv4(hostname: str) -> Optional[str]:
     return None
 
 
+def validate_public_target(url: str) -> str:
+    """
+    Enforce SSRF protection before any outbound request:
+      - Allows only http:// and https:// schemes and ports 80 / 443.
+      - Blocks localhost / .local / .internal hostnames.
+      - Resolves hostnames and rejects non-public IPs (loopback, RFC1918,
+        169.254.169.254 metadata, CGNAT, multicast, IPv6 ULA/link-local).
+    Returns the validated public IP address to pin via CurlOpt.RESOLVE.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ALLOWED_SCHEMES:
+        raise UnsafeTargetError(f"Blocked disallowed URL scheme: {parsed.scheme}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise UnsafeTargetError(f"Invalid URL port: {exc}") from exc
+    if port not in ALLOWED_PORTS:
+        raise UnsafeTargetError(f"Blocked non-standard port: {port}")
+
+    host = (parsed.hostname or "").strip().lower()
+    if (
+        not host
+        or host in ("localhost", "localhost.localdomain")
+        or host.endswith(".local")
+        or host.endswith(".internal")
+    ):
+        raise UnsafeTargetError(f"Blocked local/internal hostname: {host}")
+
+    # Direct IP literal check (blocks decimal/IPv4 and bracketed IPv6 literals)
+    try:
+        literal_ip = ipaddress.ip_address(host)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        if not _is_public_ip(literal_ip):
+            raise UnsafeTargetError(f"Blocked non-public IP literal: {host}")
+        return str(getattr(literal_ip, "ipv4_mapped", None) or literal_ip)
+
+    resolved_ip = resolve_host_ipv4(host)
+    if not resolved_ip:
+        raise RuntimeError(f"Could not resolve host: {host}")
+
+    try:
+        ip_obj = ipaddress.ip_address(resolved_ip)
+    except ValueError as exc:
+        raise UnsafeTargetError(f"Invalid resolved IP ({resolved_ip}) for host {host}") from exc
+
+    if not _is_public_ip(ip_obj):
+        raise UnsafeTargetError(f"Blocked non-public resolved IP ({resolved_ip}) for host {host}")
+    return str(getattr(ip_obj, "ipv4_mapped", None) or ip_obj)
+
+
 def _is_dns_resolution_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
@@ -226,30 +320,151 @@ def _get_with_optional_resolve(
     **kwargs: Any,
 ) -> Response:
     """
-    Issue the underlying curl_cffi GET, injecting CurlOpt.RESOLVE when an explicit
-    IPv4 address was resolved via dnspython so libcurl bypasses broken local DNS.
+    Issue the underlying curl_cffi GET, temporarily applying CurlOpt.MAXFILESIZE
+    (5 MiB cap) and CurlOpt.RESOLVE onto `target_session.curl_options` (the
+    instance attribute curl_cffi reads per request, NOT a `.get()` keyword arg).
     """
     call_kwargs = dict(kwargs)
+    extra_opts = dict(call_kwargs.pop("curl_options", None) or {})
+
+    if CurlOpt is not None and hasattr(CurlOpt, "MAXFILESIZE"):
+        extra_opts[CurlOpt.MAXFILESIZE] = MAX_RESPONSE_BYTES
+
     if resolved_ip and CurlOpt is not None and hasattr(CurlOpt, "RESOLVE"):
         parsed = urllib.parse.urlsplit(target_url)
         host = parsed.hostname
         if host:
-            resolve_entries: List[str] = [
-                f"{host}:443:{resolved_ip}",
-                f"{host}:80:{resolved_ip}",
-            ]
-            existing_opts = dict(call_kwargs.get("curl_options") or {})
-            existing_opts[CurlOpt.RESOLVE] = resolve_entries
-            call_kwargs["curl_options"] = existing_opts
+            # Skip CurlOpt.RESOLVE for literal IP hosts
+            is_ip_literal = False
+            try:
+                ipaddress.ip_address(host)
+                is_ip_literal = True
+            except ValueError:
+                pass
+            if not is_ip_literal:
+                resolve_entries: List[str] = [
+                    f"{host}:443:{resolved_ip}",
+                    f"{host}:80:{resolved_ip}",
+                ]
+                extra_opts[CurlOpt.RESOLVE] = resolve_entries
 
-    if impersonate:
-        return target_session.get(
-            target_url,
-            timeout=effective_timeout,
-            impersonate=impersonate,
-            **call_kwargs,
+    session_opts = getattr(target_session, "curl_options", None)
+    restore_opts: Optional[Dict[Any, Any]] = None
+    if extra_opts and isinstance(session_opts, dict):
+        restore_opts = dict(session_opts)
+        merged = dict(session_opts)
+        merged.update(extra_opts)
+        target_session.curl_options = merged
+
+    try:
+        if impersonate:
+            return target_session.get(
+                target_url,
+                timeout=effective_timeout,
+                impersonate=impersonate,
+                **call_kwargs,
+            )
+        return target_session.get(target_url, timeout=effective_timeout, **call_kwargs)
+    finally:
+        if restore_opts is not None:
+            target_session.curl_options = restore_opts
+
+
+def _check_response_size_limit(resp: Response) -> None:
+    """Enforce MAX_RESPONSE_BYTES against Content-Length header and downloaded body."""
+    headers = getattr(resp, "headers", None) or {}
+    if isinstance(headers, dict):
+        raw_cl = headers.get("content-length") or headers.get("Content-Length")
+    else:
+        raw_cl = headers.get("content-length") if hasattr(headers, "get") else None
+    if raw_cl is not None:
+        cl_int: Optional[int] = None
+        try:
+            cl_int = int(str(raw_cl).strip())
+        except (ValueError, TypeError):
+            cl_int = None
+        if cl_int is not None and cl_int > MAX_RESPONSE_BYTES:
+            raise ResponseTooLargeError(
+                f"Response Content-Length ({cl_int}) exceeded {MAX_RESPONSE_BYTES} byte limit"
+            )
+
+    body = getattr(resp, "content", None)
+    if isinstance(body, (bytes, bytearray)) and len(body) > MAX_RESPONSE_BYTES:
+        raise ResponseTooLargeError(
+            f"Response body ({len(body)} bytes) exceeded {MAX_RESPONSE_BYTES} byte limit"
         )
-    return target_session.get(target_url, timeout=effective_timeout, **call_kwargs)
+    text_body = getattr(resp, "text", None)
+    if isinstance(text_body, str) and len(text_body.encode("utf-8", errors="ignore")) > MAX_RESPONSE_BYTES:
+        raise ResponseTooLargeError(
+            f"Response text exceeded {MAX_RESPONSE_BYTES} byte limit"
+        )
+
+
+def _fetch_single_hop_with_recovery(
+    target_session: Session,
+    hop_url: str,
+    effective_timeout: Union[int, float, Tuple[Union[int, float], Union[int, float]]],
+    impersonate: Optional[str] = None,
+    allow_http_fallback: bool = True,
+    **kwargs: Any,
+) -> Tuple[Response, str]:
+    """
+    Validate a single URL hop against SSRF rules, pin its validated public IPv4
+    via CurlOpt.RESOLVE, handle www./bare DNS fallback and HTTPS SSL -> HTTP fallback,
+    and verify the response stays within MAX_RESPONSE_BYTES.
+    """
+    safe_url = redact_url(hop_url)
+    effective_url = hop_url
+
+    try:
+        pinned_ip = validate_public_target(hop_url)
+    except UnsafeTargetError:
+        raise
+    except Exception as dns_exc:
+        alt_url = _toggle_www_url(hop_url)
+        if alt_url:
+            alt_ip = validate_public_target(alt_url)
+            logger.info(
+                f"DNS recovery: retrying alternate host {redact_url(alt_url)} ({alt_ip})"
+            )
+            effective_url = alt_url
+            pinned_ip = alt_ip
+        else:
+            raise dns_exc
+
+    try:
+        resp = _get_with_optional_resolve(
+            target_session,
+            effective_url,
+            effective_timeout,
+            impersonate=impersonate,
+            resolved_ip=pinned_ip,
+            allow_redirects=False,
+            **kwargs,
+        )
+    except Exception as exc:
+        # Retry plain HTTP once on HTTPS SSL failure (helps detect No-SSL pitches)
+        if allow_http_fallback and _is_ssl_error(exc) and effective_url.startswith("https://"):
+            http_url = "http://" + effective_url[8:]
+            http_ip = validate_public_target(http_url)
+            logger.warning(
+                f"HTTPS SSL error for {safe_url}. Falling back once to HTTP: {redact_url(http_url)}"
+            )
+            effective_url = http_url
+            resp = _get_with_optional_resolve(
+                target_session,
+                http_url,
+                effective_timeout,
+                impersonate=impersonate,
+                resolved_ip=http_ip,
+                allow_redirects=False,
+                **kwargs,
+            )
+        else:
+            raise
+
+    _check_response_size_limit(resp)
+    return resp, effective_url
 
 
 def _execute_get(
@@ -261,83 +476,39 @@ def _execute_get(
     **kwargs: Any,
 ) -> Response:
     """
-    Execute GET request with robust DNS resolution recovery (dnspython + CurlOpt.RESOLVE
-    + www./bare hostname toggle) and optional HTTP fallback on HTTPS SSL failure.
+    Execute GET request with SSRF protection & IP pinning on every redirect hop,
+    DNS recovery, optional HTTP fallback on SSL failure, and 5 MiB response size cap.
     """
-    safe_url = redact_url(target_url)
-    try:
-        return _get_with_optional_resolve(
-            target_session,
-            target_url,
-            effective_timeout,
+    hop_kwargs = dict(kwargs)
+    follow_redirects = bool(hop_kwargs.pop("allow_redirects", True))
+    current_url = target_url
+
+    for hop in range(MAX_REDIRECT_HOPS + 1):
+        # Query params apply only to the initial request hop; redirect Location URLs include their own.
+        current_kwargs = hop_kwargs if hop == 0 else {k: v for k, v in hop_kwargs.items() if k != "params"}
+        resp, effective_url = _fetch_single_hop_with_recovery(
+            target_session=target_session,
+            hop_url=current_url,
+            effective_timeout=effective_timeout,
             impersonate=impersonate,
-            **kwargs,
+            allow_http_fallback=allow_http_fallback,
+            **current_kwargs,
         )
-    except Exception as exc:
-        # 1. DNS error recovery: resolve via 1.1.1.1/8.8.8.8 and inject IP directly into libcurl
-        if _is_dns_resolution_error(exc):
-            parsed = urllib.parse.urlsplit(target_url)
-            host = parsed.hostname or ""
-            ip = resolve_host_ipv4(host)
-            if ip:
-                logger.info(
-                    f"DNS recovery: retrying {safe_url} with public-DNS IPv4 ({ip})"
+
+        if follow_redirects and int(getattr(resp, "status_code", 0)) in (301, 302, 303, 307, 308):
+            headers = getattr(resp, "headers", None) or {}
+            location = headers.get("location") or headers.get("Location") if hasattr(headers, "get") else None
+            if location:
+                next_url = urllib.parse.urljoin(effective_url, str(location).strip())
+                logger.debug(
+                    f"Following redirect hop {hop + 1}/{MAX_REDIRECT_HOPS} -> {redact_url(next_url)}"
                 )
-                try:
-                    return _get_with_optional_resolve(
-                        target_session,
-                        target_url,
-                        effective_timeout,
-                        impersonate=impersonate,
-                        resolved_ip=ip,
-                        **kwargs,
-                    )
-                except Exception:
-                    pass
+                current_url = next_url
+                continue
 
-            # Try toggling www. <-> bare domain (many SMBs misconfigure one DNS record)
-            alt_url = _toggle_www_url(target_url)
-            if alt_url:
-                alt_host = urllib.parse.urlsplit(alt_url).hostname or ""
-                alt_ip = resolve_host_ipv4(alt_host)
-                if alt_ip:
-                    logger.info(
-                        f"DNS recovery: retrying alternate host {redact_url(alt_url)} ({alt_ip})"
-                    )
-                    try:
-                        return _get_with_optional_resolve(
-                            target_session,
-                            alt_url,
-                            effective_timeout,
-                            impersonate=impersonate,
-                            resolved_ip=alt_ip,
-                            **kwargs,
-                        )
-                    except Exception:
-                        return _get_with_optional_resolve(
-                            target_session,
-                            alt_url,
-                            effective_timeout,
-                            impersonate=impersonate,
-                            **kwargs,
-                        )
-            raise
+        return resp
 
-        # 2. HTTPS SSL failure -> retry plain HTTP if allowed (helps detect No-SSL pitches!)
-        if allow_http_fallback and _is_ssl_error(exc) and target_url.startswith("https://"):
-            http_url = "http://" + target_url[8:]
-            logger.warning(
-                f"HTTPS SSL error for {safe_url}. Falling back once to HTTP: {redact_url(http_url)}"
-            )
-            return _get_with_optional_resolve(
-                target_session,
-                http_url,
-                effective_timeout,
-                impersonate=impersonate,
-                **kwargs,
-            )
-
-        raise
+    raise ValueError(f"Exceeded max redirect hops ({MAX_REDIRECT_HOPS})")
 
 
 def get(
@@ -350,14 +521,25 @@ def get(
     **kwargs: Any,
 ) -> Response:
     """
-    Execute a stealth HTTP GET request with Chrome TLS fingerprinting, secret-safe
-    logging, DNS resolution recovery, and behavioral timing.
+    Execute a stealth HTTP GET request with Chrome TLS fingerprinting, SSRF target
+    validation, 5 MiB response cap, secret-safe logging, DNS recovery, and timing jitter.
     """
     if requests is None:
         raise RuntimeError(
             "curl_cffi is required by stealth.py but is not installed. "
             "Please install it via 'pip install curl_cffi'."
         )
+
+    # Validate target BEFORE sleeping behavioral delay so SSRF attempts fail fast
+    validate_public_target_precheck = None
+    try:
+        validate_public_target_precheck = validate_public_target(url)
+    except UnsafeTargetError:
+        raise
+    except Exception:
+        # Defer www. fallback / DNS error handling to _execute_get after delay
+        validate_public_target_precheck = None
+    _ = validate_public_target_precheck
 
     if apply_delay:
         human_delay(mode="request")
