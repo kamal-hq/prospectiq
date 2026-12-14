@@ -26,7 +26,7 @@ export const NICHE_VERTICALS: string[] = [
   "Beauty, Fitness & Local Events",
 ];
 
-export const SUGGESTED_CITIES: string[] = [
+export const US_CITIES: string[] = [
   "Houston, TX",
   "Austin, TX",
   "Dallas, TX",
@@ -48,6 +48,50 @@ export const SUGGESTED_CITIES: string[] = [
   "Salt Lake City, UT",
   "Portland, OR",
 ];
+
+export const EUROPE_CITIES: string[] = [
+  "London, UK",
+  "Manchester, UK",
+  "Birmingham, UK",
+  "Edinburgh, UK",
+  "Bristol, UK",
+  "Dublin, Ireland",
+  "Amsterdam, Netherlands",
+  "Rotterdam, Netherlands",
+  "Berlin, Germany",
+  "Munich, Germany",
+  "Hamburg, Germany",
+  "Frankfurt, Germany",
+  "Paris, France",
+  "Lyon, France",
+  "Madrid, Spain",
+  "Barcelona, Spain",
+  "Milan, Italy",
+  "Rome, Italy",
+  "Zurich, Switzerland",
+  "Vienna, Austria",
+  "Stockholm, Sweden",
+  "Copenhagen, Denmark",
+  "Brussels, Belgium",
+  "Lisbon, Portugal",
+];
+
+export const CITY_REGIONS: Record<"US" | "UK & Europe", string[]> = {
+  US: US_CITIES,
+  "UK & Europe": EUROPE_CITIES,
+};
+
+function interleaveMarkets(usCities: string[], euCities: string[]): string[] {
+  const out: string[] = [];
+  const maxLen = Math.max(usCities.length, euCities.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i < usCities.length) out.push(usCities[i]);
+    if (i < euCities.length) out.push(euCities[i]);
+  }
+  return out;
+}
+
+export const SUGGESTED_CITIES: string[] = interleaveMarkets(US_CITIES, EUROPE_CITIES);
 
 /**
  * Curated Evergreen Niches Bank derived from `Evergreen Niches.xlsx` (Sheet1:
