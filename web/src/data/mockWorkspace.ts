@@ -141,9 +141,37 @@ export const mockJobs: ScrapeJob[] = [
 ];
 
 export const mockQuotas: ApiQuotaRow[] = [
-  { month_key: "demo", provider: "serpapi", calls_used: 42, monthly_limit: 250 },
-  { month_key: "demo", provider: "brave", calls_used: 18, monthly_limit: 1000 },
-  { month_key: "demo", provider: "hunter", calls_used: 11, monthly_limit: 50 },
+  {
+    month_key: "demo",
+    provider: "serpapi",
+    calls_used: 29,
+    monthly_limit: 500,
+    reset_at: "2027-01-03T00:00:00Z",
+    metadata: {
+      manual_reserve: 50,
+      auto_cap: 450,
+      keys: {
+        key1: { used: 29, limit: 250, left: 221, renewal_day: 3 },
+        key2: { used: 0, limit: 250, left: 250, renewal_day: 8 },
+      },
+    },
+  },
+  {
+    month_key: "demo",
+    provider: "brave",
+    calls_used: 3,
+    monthly_limit: 1000,
+    reset_at: "2027-01-01T00:00:00Z",
+    metadata: { auto_cap: 990 },
+  },
+  {
+    month_key: "demo",
+    provider: "hunter",
+    calls_used: 39,
+    monthly_limit: 50,
+    reset_at: "2026-12-23T09:14:00Z",
+    metadata: { available: 11, refund_unbilled: true },
+  },
 ];
 
 export const mockExclusions: ExclusionRule[] = [
