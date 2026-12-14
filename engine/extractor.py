@@ -483,6 +483,12 @@ def _query_hunter_api(
         log.error(f"Tracker check failed for Hunter.io: {exc}")
         return [], None
 
+    def _safe_refund_hunter() -> None:
+        try:
+            tracker.refund_quota("hunter")
+        except Exception:
+            pass
+
     try:
         response = stealth.get(
             "https://api.hunter.io/v2/domain-search",
@@ -492,20 +498,28 @@ def _query_hunter_api(
         )
 
         if response.status_code == 429:
+            _safe_refund_hunter()
             log.warning("Hunter.io returned HTTP 429 (Quota/Rate limit).")
             return [], "QUOTA_EXHAUSTED"
         if response.status_code != 200:
+            _safe_refund_hunter()
             log.debug(f"Hunter.io returned HTTP {response.status_code} for {domain}")
             return [], None
 
         payload = response.json()
         emails_data = payload.get("data", {}).get("emails", [])
+        if not emails_data:
+            # Hunter.io does not deduct a Domain Search credit when 0 emails are returned.
+            _safe_refund_hunter()
+            return [], None
+
         raw_emails = [e.get("value", "") for e in emails_data if e.get("value")]
         ranked = _rank_emails(raw_emails, domain, business_name)
         if ranked:
             log.info(f"Hunter.io fallback found email for {domain}: {ranked[0]}")
         return ranked, None
     except Exception as exc:
+        _safe_refund_hunter()
         log.error(f"Hunter.io fallback failed for {domain}: {exc}")
         return [], None
 
