@@ -28,14 +28,24 @@ from engine.config import (
     FRANCHISE_BRANDS,
     REQUEST_TIMEOUT,
     SERPAPI_API_KEY,
+    SERPAPI_API_KEY_2,
     SERPAPI_MONTHLY_QUOTA,
+    SERPAPI_PER_KEY_QUOTA,
     SOCIAL_ONLY_WEBSITE_DOMAINS,
     TRACKING_QUERY_PARAMS,
+    get_serpapi_keys,
 )
 from engine.logger import setup_logger
 from engine.models import RawCandidate
 from engine import stealth
-from engine.tracker import QuotaExhaustedError, check_and_increment
+from engine.tracker import (
+    QuotaExhaustedError,
+    check_and_increment,
+    get_serpapi_live_key_state,
+    refund_quota,
+    select_serpapi_key_order,
+    set_serpapi_live_key_state,
+)
 
 log = setup_logger("discovery")
 
@@ -219,6 +229,31 @@ def _parse_int(value: object, default: int = 0) -> int:
         return default
 
 
+def _mark_serpapi_key_exhausted(key_id: str) -> None:
+    """Record in-memory exhaustion for a SerpApi key so subsequent queries fail over immediately."""
+    state = get_serpapi_live_key_state()
+    entry = state.get(key_id, {})
+    entry["exhausted"] = True
+    entry["left"] = 0
+    state[key_id] = entry
+    set_serpapi_live_key_state(state)
+
+
+def _decrement_serpapi_key_cache(key_id: str) -> None:
+    """Reflect a single billed call in cached live key state if present."""
+    state = get_serpapi_live_key_state()
+    if key_id not in state:
+        return
+    entry = state[key_id]
+    if entry.get("left") is not None:
+        left_val = max(0, int(entry["left"]) - 1)
+        entry["left"] = left_val
+        entry["used"] = int(entry.get("used") or 0) + 1
+        entry["exhausted"] = left_val <= 0
+        state[key_id] = entry
+        set_serpapi_live_key_state(state)
+
+
 def _search_serpapi(
     city: str,
     industry: str,
@@ -227,104 +262,144 @@ def _search_serpapi(
 ) -> List[RawCandidate]:
     """
     Priority 1: Query SerpApi Google Maps engine to discover rich local business leads.
-    Supports `start` pagination offset. Filters out closed listings, strips aggregator
-    URLs, splits social-only URLs into `prefilled_socials`, and flags franchises.
+    Supports dual-key Earliest-Renewal-First rotation with instant failover on 429/errors,
+    `start` pagination offset, and automatic quota refunds for unbilled/cached responses.
     """
-    if not SERPAPI_API_KEY:
+    configured_keys = get_serpapi_keys(
+        primary_key=SERPAPI_API_KEY,
+        secondary_key=SERPAPI_API_KEY_2,
+    )
+    if not configured_keys:
         log.warning("SerpApi key missing. Skipping Priority 1 (SerpApi).")
         return []
 
-    try:
-        check_and_increment("serpapi", SERPAPI_MONTHLY_QUOTA)
-    except QuotaExhaustedError as exc:
-        log.warning(f"SerpApi quota exhausted: {exc}. Falling back to Priority 2 (Brave).")
-        return []
-    except Exception as exc:
-        log.error(f"Tracker check failed for SerpApi: {exc}. Skipping Priority 1.")
+    ordered_keys = select_serpapi_key_order(configured_keys)
+    if not ordered_keys:
+        log.warning("All configured SerpApi keys are exhausted. Falling back to Priority 2 (Brave).")
         return []
 
+    effective_limit = max(
+        int(SERPAPI_MONTHLY_QUOTA),
+        len(configured_keys) * SERPAPI_PER_KEY_QUOTA,
+    )
     query = f"{industry} in {city}"
     url = "https://serpapi.com/search.json"
-    params = {
-        "engine": "google_maps",
-        "q": query,
-        "api_key": SERPAPI_API_KEY,
-        "type": "search",
-    }
-    if start > 0:
-        params["start"] = str(start)
 
-    log.info(
-        f"Priority 1: Searching SerpApi (Google Maps) -> '{industry}' in '{city}' (start={start})"
-    )
-    candidates: List[RawCandidate] = []
-
-    try:
-        response = stealth.get(url, params=params, timeout=REQUEST_TIMEOUT)
-
-        if response.status_code == 429:
-            log.warning("SerpApi returned HTTP 429. Falling back to Priority 2 (Brave).")
+    for key_entry in ordered_keys:
+        key_id = str(key_entry["id"])
+        try:
+            check_and_increment("serpapi", effective_limit)
+        except QuotaExhaustedError as exc:
+            log.warning(f"SerpApi quota exhausted: {exc}. Falling back to Priority 2 (Brave).")
+            return []
+        except Exception as exc:
+            log.error(f"Tracker check failed for SerpApi: {exc}. Skipping Priority 1.")
             return []
 
-        if response.status_code != 200:
-            log.warning(f"SerpApi returned HTTP {response.status_code}")
-            return []
+        params = {
+            "engine": "google_maps",
+            "q": query,
+            "api_key": key_entry["api_key"],
+            "type": "search",
+        }
+        if start > 0:
+            params["start"] = str(start)
 
-        data = response.json()
-        if "error" in data:
-            log.warning(f"SerpApi JSON error: {data['error']}. Falling back to Priority 2.")
-            return []
+        log.info(
+            f"Priority 1: Searching SerpApi ({key_id}, Google Maps) -> '{industry}' in '{city}' (start={start})"
+        )
 
-        local_results = data.get("local_results", [])
-        for item in local_results:
-            biz_status = _extract_business_status(item)
-            if biz_status == "CLOSED_PERMANENTLY":
-                log.info(f"Filtered permanently closed business: '{item.get('title', '')}'")
+        try:
+            response = stealth.get(url, params=params, timeout=REQUEST_TIMEOUT)
+
+            if response.status_code in (401, 403, 429):
+                refund_quota("serpapi")
+                _mark_serpapi_key_exhausted(key_id)
+                log.warning(
+                    f"SerpApi ({key_id}) returned HTTP {response.status_code}. Failing over..."
+                )
                 continue
 
-            raw_title = item.get("title", "")
-            biz_name = _clean_business_name(raw_title)
-            if not biz_name or len(biz_name) < 2:
+            if response.status_code != 200:
+                refund_quota("serpapi")
+                log.warning(f"SerpApi ({key_id}) returned HTTP {response.status_code}")
+                return []
+
+            data = response.json()
+            if "error" in data:
+                refund_quota("serpapi")
+                _mark_serpapi_key_exhausted(key_id)
+                log.warning(
+                    f"SerpApi ({key_id}) JSON error: {data['error']}. Failing over..."
+                )
                 continue
 
-            raw_website = item.get("website")
-            clean_website, prefilled_socials, is_agg = classify_candidate_url(raw_website)
-            if is_agg:
-                log.info(
-                    f"Stripped aggregator website ({raw_website}) for Maps business '{biz_name}' -> NO_WEBSITE"
-                )
-                clean_website = None
-
-            domain = extract_root_domain(clean_website)
-            place_id = item.get("place_id") or item.get("data_id")
-            phone = str(item.get("phone")).strip() if item.get("phone") else None
-            address = str(item.get("address")).strip() if item.get("address") else None
-
-            candidates.append(
-                RawCandidate(
-                    place_id=str(place_id) if place_id else None,
-                    business_name=biz_name,
-                    city=city,
-                    industry=industry,
-                    phone=phone,
-                    address=address,
-                    rating=_parse_float(item.get("rating")),
-                    reviews_count=_parse_int(item.get("reviews"), default=0),
-                    business_status=biz_status,
-                    is_franchise=_is_franchise(biz_name, domain),
-                    website_url=clean_website,
-                    prefilled_socials=prefilled_socials,
-                )
+            search_metadata = data.get("search_metadata") or {}
+            is_cached = (
+                str(search_metadata.get("status", "")).lower() == "cached"
+                or bool(search_metadata.get("cached"))
             )
+            if is_cached:
+                refund_quota("serpapi")
+                log.info(f"SerpApi ({key_id}) returned cached results (0 credits billed).")
+            else:
+                _decrement_serpapi_key_cache(key_id)
 
-            if len(candidates) >= max_results:
-                break
+            candidates: List[RawCandidate] = []
+            local_results = data.get("local_results", [])
+            for item in local_results:
+                biz_status = _extract_business_status(item)
+                if biz_status == "CLOSED_PERMANENTLY":
+                    log.info(f"Filtered permanently closed business: '{item.get('title', '')}'")
+                    continue
 
-        log.info(f"SerpApi discovered {len(candidates)} clean candidates for '{industry}' in '{city}'")
-    except Exception as exc:
-        log.error(f"SerpApi search failed for '{industry}' in '{city}': {exc}")
+                raw_title = item.get("title", "")
+                biz_name = _clean_business_name(raw_title)
+                if not biz_name or len(biz_name) < 2:
+                    continue
 
-    return candidates
+                raw_website = item.get("website")
+                clean_website, prefilled_socials, is_agg = classify_candidate_url(raw_website)
+                if is_agg:
+                    log.info(
+                        f"Stripped aggregator website ({raw_website}) for Maps business '{biz_name}' -> NO_WEBSITE"
+                    )
+                    clean_website = None
+
+                domain = extract_root_domain(clean_website)
+                place_id = item.get("place_id") or item.get("data_id")
+                phone = str(item.get("phone")).strip() if item.get("phone") else None
+                address = str(item.get("address")).strip() if item.get("address") else None
+
+                candidates.append(
+                    RawCandidate(
+                        place_id=str(place_id) if place_id else None,
+                        business_name=biz_name,
+                        city=city,
+                        industry=industry,
+                        phone=phone,
+                        address=address,
+                        rating=_parse_float(item.get("rating")),
+                        reviews_count=_parse_int(item.get("reviews"), default=0),
+                        business_status=biz_status,
+                        is_franchise=_is_franchise(biz_name, domain),
+                        website_url=clean_website,
+                        prefilled_socials=prefilled_socials,
+                    )
+                )
+
+                if len(candidates) >= max_results:
+                    break
+
+            log.info(
+                f"SerpApi ({key_id}) discovered {len(candidates)} clean candidates for '{industry}' in '{city}'"
+            )
+            return candidates
+        except Exception as exc:
+            refund_quota("serpapi")
+            log.error(f"SerpApi ({key_id}) search failed for '{industry}' in '{city}': {exc}")
+
+    return []
 
 
 def _search_brave(
@@ -373,10 +448,12 @@ def _search_brave(
         response = stealth.get(url, headers=headers, params=params, timeout=REQUEST_TIMEOUT)
 
         if response.status_code == 429:
+            refund_quota("brave")
             log.warning("Brave API returned HTTP 429 (Rate limited/Quota exhausted).")
             return []
 
         if response.status_code != 200:
+            refund_quota("brave")
             log.warning(f"Brave API returned HTTP {response.status_code}")
             return []
 
@@ -413,6 +490,7 @@ def _search_brave(
 
         log.info(f"Brave API discovered {len(candidates)} clean candidates for '{industry}' in '{city}'")
     except Exception as exc:
+        refund_quota("brave")
         log.error(f"Brave API search failed for '{industry}' in '{city}': {exc}")
 
     return candidates
@@ -423,21 +501,40 @@ def discover_leads(
     industry: str,
     max_results: int = 10,
     start: int = 0,
+    provider: str = "auto",
 ) -> List[RawCandidate]:
     """
-    Orchestrate business discovery across the fallback chain:
-    Priority 1 (SerpApi Google Maps) -> Priority 2 (Brave Search) -> graceful [].
+    Orchestrate business discovery across the fallback chain or an explicit provider lane:
+      - `provider="auto"` (default): SerpApi Google Maps -> Brave Search fallback
+      - `provider="serpapi"`: SerpApi Google Maps lane only (dual-key EDF)
+      - `provider="brave"`: Brave Search lane directly
     """
+    lane = (provider or "auto").strip().lower()
+    brave_offset = start // 20 if start > 0 else 0
+
+    if lane == "brave":
+        candidates = _search_brave(
+            city=city,
+            industry=industry,
+            max_results=max_results,
+            offset=brave_offset,
+        )
+        if candidates:
+            return candidates
+        log.warning(f"No Brave leads discovered or quota exhausted for '{industry}' in '{city}'.")
+        return []
+
     candidates = _search_serpapi(
         city=city,
         industry=industry,
         max_results=max_results,
         start=start,
     )
-    if candidates:
+    if candidates or lane == "serpapi":
+        if not candidates:
+            log.warning(f"No SerpApi leads discovered or quota exhausted for '{industry}' in '{city}'.")
         return candidates
 
-    brave_offset = start // 20 if start > 0 else 0
     candidates = _search_brave(
         city=city,
         industry=industry,

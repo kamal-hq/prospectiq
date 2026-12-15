@@ -14,7 +14,7 @@ import type {
 } from "./types";
 
 const DEFAULT_LIMITS: Record<ApiProvider, number> = {
-  serpapi: 250,
+  serpapi: 500,
   brave: 1000,
   hunter: 50,
 };

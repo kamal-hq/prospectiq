@@ -109,6 +109,8 @@ export interface ApiQuotaRow {
   provider: ApiProvider;
   calls_used: number;
   monthly_limit: number;
+  reset_at?: string | null;
+  metadata?: Record<string, unknown> | null;
   updated_at?: string;
 }
 

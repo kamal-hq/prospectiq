@@ -1217,6 +1217,73 @@ def advance_target_cursor(
     )
 
 
+def replenish_target_queue_if_needed(
+    min_eligible: int = 8,
+    max_results_per_run: int = 20,
+) -> int:
+    """
+    Ensure `prospectiq.target_queue` always has at least `min_eligible` active,
+    non-cooled-down targets by seeding fresh `(city, industry)` pairs from the
+    interleaved US + UK/Europe Evergreen Niches Bank when older pairs cool down.
+    """
+    if min_eligible <= 0 or not is_cloud_enabled():
+        return 0
+
+    try:
+        from engine import niches_bank
+
+        schema = get_supabase_schema_client()
+        resp = (
+            schema.table("target_queue")
+            .select("city, industry, enabled, cooldown_until, exhausted")
+            .execute()
+        )
+        rows = list(resp.data or [])
+        existing_pairs = [
+            (str(r.get("city") or ""), str(r.get("industry") or ""))
+            for r in rows
+        ]
+        now_utc = datetime.now(timezone.utc)
+        eligible_count = sum(
+            1
+            for r in rows
+            if r.get("enabled", True) and not is_target_cooled_down(r, now_utc)[0]
+        )
+        shortfall = max(0, int(min_eligible) - eligible_count)
+        if shortfall == 0:
+            return 0
+
+        suggestions = niches_bank.suggest_fresh_targets(
+            existing_pairs=existing_pairs,
+            limit=shortfall,
+        )
+        if not suggestions:
+            return 0
+
+        payload = [
+            {
+                "city": item["city"],
+                "industry": item["industry"],
+                "enabled": True,
+                "priority": 5 if item.get("ticket_tier") == "HIGH" else 6,
+                "next_page_offset": 0,
+                "max_results_per_run": max(1, int(max_results_per_run)),
+            }
+            for item in suggestions
+        ]
+        schema.table("target_queue").upsert(
+            payload,
+            on_conflict="city,industry",
+        ).execute()
+        log.info(
+            f"Auto-replenished target_queue with {len(payload)} fresh US/UK/EU target(s)."
+        )
+        return len(payload)
+    except Exception as exc:
+        log.warning(f"Non-fatal target_queue replenish failure: {exc}")
+        return 0
+
+
 def record_target_yield(
     target_id: Optional[str],
     discovered: int,

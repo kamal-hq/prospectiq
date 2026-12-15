@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from colorama import Fore, Style, init as colorama_init
 
-from engine import config, database, discovery, extractor, scorer, validator
+from engine import config, database, discovery, extractor, scorer, tracker, validator
 from engine.logger import setup_logger
 from engine.models import BusinessLead, RawCandidate
 
@@ -262,6 +262,32 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Maximum target_queue rows to process per --queue run (default: 2)",
     )
     parser.add_argument(
+        "--auto-pace",
+        action="store_true",
+        help="Automatically pace queue targets across SerpApi (450 auto/50 manual) & Brave (990 auto) monthly caps",
+    )
+    parser.add_argument(
+        "--auto-replenish",
+        action="store_true",
+        help="Auto-seed fresh US + UK/Europe Evergreen Niches targets into target_queue when eligible targets run low",
+    )
+    parser.add_argument(
+        "--runs-per-day",
+        type=int,
+        default=3,
+        help="Scheduled runs per UTC day used for monthly budget pacing (default: 3)",
+    )
+    parser.add_argument(
+        "--sync-quotas",
+        action="store_true",
+        help="Force 0-credit live quota sync from SerpApi and Hunter account endpoints",
+    )
+    parser.add_argument(
+        "--skip-quota-sync",
+        action="store_true",
+        help="Skip live 0-credit provider account sync",
+    )
+    parser.add_argument(
         "--job-id",
         type=str,
         default=None,
@@ -301,29 +327,75 @@ def _collect_live_candidates(
         if not database.is_cloud_enabled():
             log.warning("--queue requested without Supabase config; falling back to --cities x --niches.")
         else:
-            targets = database.fetch_next_targets(limit=args.queue_limit)
-            if not targets:
-                log.info("No eligible (active, non-cooled-down) rows found in prospectiq.target_queue.")
-                return [], [], [], [], [], []
+            auto_pace = bool(getattr(args, "auto_pace", False))
+            auto_replenish = bool(getattr(args, "auto_replenish", False))
+            runs_per_day = int(getattr(args, "runs_per_day", 3) or 3)
 
-            resolved_cities = [str(t["city"]) for t in targets]
-            resolved_niches = [str(t["industry"]) for t in targets]
+            if auto_pace:
+                budget = tracker.compute_run_budget(runs_per_day=runs_per_day)
+                serp_count = budget["serpapi_targets"]
+                brave_count = budget["brave_targets"]
+                fetch_limit = serp_count + brave_count
+                log.info(
+                    f"Auto-paced run budget: serpapi={serp_count} (auto remaining={budget['serpapi_remaining_auto']}, "
+                    f"manual reserve={budget['serpapi_manual_reserve']}), "
+                    f"brave={brave_count} (auto remaining={budget['brave_remaining_auto']})"
+                )
+                if fetch_limit <= 0:
+                    log.info("All automated SerpApi and Brave cron budgets exhausted for current cycle.")
+                    return [], [], [], [], [], []
+                if auto_replenish:
+                    database.replenish_target_queue_if_needed(
+                        min_eligible=max(fetch_limit + 4, 8),
+                        max_results_per_run=args.max_results,
+                    )
+                targets = database.fetch_next_targets(limit=fetch_limit)
+                if not targets:
+                    log.info("No eligible (active, non-cooled-down) rows found in prospectiq.target_queue.")
+                    return [], [], [], [], [], []
+                lane_pairs: List[Tuple[Optional[str], Dict[str, Any]]] = (
+                    [("serpapi", t) for t in targets[:serp_count]]
+                    + [("brave", t) for t in targets[serp_count : serp_count + brave_count]]
+                )
+            else:
+                if auto_replenish:
+                    database.replenish_target_queue_if_needed(
+                        min_eligible=max(args.queue_limit, 4),
+                        max_results_per_run=args.max_results,
+                    )
+                targets = database.fetch_next_targets(limit=args.queue_limit)
+                if not targets:
+                    log.info("No eligible (active, non-cooled-down) rows found in prospectiq.target_queue.")
+                    return [], [], [], [], [], []
+                lane_pairs = [(None, t) for t in targets]
+
+            resolved_cities = [str(t["city"]) for _, t in lane_pairs]
+            resolved_niches = [str(t["industry"]) for _, t in lane_pairs]
             print(
-                f"{Fore.GREEN}[MODE] Running CLOUD QUEUE MODE across {len(targets)} queued targets.{Style.RESET_ALL}"
+                f"{Fore.GREEN}[MODE] Running CLOUD QUEUE MODE across {len(lane_pairs)} queued targets.{Style.RESET_ALL}"
             )
-            for target in targets:
+            for lane_provider, target in lane_pairs:
                 t_city = str(target["city"])
                 t_niche = str(target["industry"])
                 t_offset = int(target.get("next_page_offset") or 0)
                 t_max = int(target.get("max_results_per_run") or args.max_results)
                 t_id = str(target["id"])
                 try:
-                    discovered = discovery.discover_leads(
-                        city=t_city,
-                        industry=t_niche,
-                        max_results=t_max,
-                        start=t_offset,
-                    )
+                    if lane_provider is not None:
+                        discovered = discovery.discover_leads(
+                            city=t_city,
+                            industry=t_niche,
+                            max_results=t_max,
+                            start=t_offset,
+                            provider=lane_provider,
+                        )
+                    else:
+                        discovered = discovery.discover_leads(
+                            city=t_city,
+                            industry=t_niche,
+                            max_results=t_max,
+                            start=t_offset,
+                        )
                     candidates.extend(discovered)
                     candidate_target_ids.extend([t_id] * len(discovered))
                     query_records.append(
@@ -462,6 +534,16 @@ def main(argv: Optional[List[str]] = None) -> None:
     job_id: Optional[str] = None
     final_status = "COMPLETED"
 
+    should_sync_quotas = bool(
+        args.live
+        and not getattr(args, "skip_quota_sync", False)
+        and (
+            getattr(args, "auto_pace", False)
+            or getattr(args, "sync_quotas", False)
+            or os.getenv("GITHUB_ACTIONS") == "true"
+        )
+    )
+
     try:
         if not args.live:
             candidates = _build_mock_candidates()
@@ -481,6 +563,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                     job_id=args.job_id,
                 )
         else:
+            if should_sync_quotas:
+                try:
+                    tracker.sync_live_provider_quotas()
+                except Exception as exc:
+                    log.debug(f"Pre-run quota sync skipped: {exc}")
+
             candidates, query_records, job_cities, job_niches, errors, candidate_target_ids = _collect_live_candidates(
                 args, cities, niches
             )
@@ -675,6 +763,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                 )
             except Exception as exc:
                 log.warning(f"Non-fatal failure recording target yield for {target_id}: {exc}")
+
+        if should_sync_quotas:
+            try:
+                tracker.sync_live_provider_quotas()
+            except Exception as exc:
+                log.debug(f"Post-run quota sync skipped: {exc}")
 
         if errors or summary["quota_exhausted"] > 0:
             final_status = "PARTIAL"

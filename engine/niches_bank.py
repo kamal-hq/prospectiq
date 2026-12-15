@@ -22,7 +22,7 @@ VERTICALS: List[str] = [
 ]
 
 
-DEFAULT_TARGET_CITIES: List[str] = [
+US_CITIES: List[str] = [
     "Houston, TX",
     "Austin, TX",
     "Dallas, TX",
@@ -44,6 +44,52 @@ DEFAULT_TARGET_CITIES: List[str] = [
     "Salt Lake City, UT",
     "Portland, OR",
 ]
+
+EUROPE_CITIES: List[str] = [
+    "London, UK",
+    "Manchester, UK",
+    "Birmingham, UK",
+    "Edinburgh, UK",
+    "Bristol, UK",
+    "Dublin, Ireland",
+    "Amsterdam, Netherlands",
+    "Rotterdam, Netherlands",
+    "Berlin, Germany",
+    "Munich, Germany",
+    "Hamburg, Germany",
+    "Frankfurt, Germany",
+    "Paris, France",
+    "Lyon, France",
+    "Madrid, Spain",
+    "Barcelona, Spain",
+    "Milan, Italy",
+    "Rome, Italy",
+    "Zurich, Switzerland",
+    "Vienna, Austria",
+    "Stockholm, Sweden",
+    "Copenhagen, Denmark",
+    "Brussels, Belgium",
+    "Lisbon, Portugal",
+]
+
+CITY_REGIONS: Dict[str, List[str]] = {
+    "US": list(US_CITIES),
+    "UK & Europe": list(EUROPE_CITIES),
+}
+
+
+def _interleave_markets(us_cities: List[str], eu_cities: List[str]) -> List[str]:
+    interleaved: List[str] = []
+    max_len = max(len(us_cities), len(eu_cities))
+    for i in range(max_len):
+        if i < len(us_cities):
+            interleaved.append(us_cities[i])
+        if i < len(eu_cities):
+            interleaved.append(eu_cities[i])
+    return interleaved
+
+
+DEFAULT_TARGET_CITIES: List[str] = _interleave_markets(US_CITIES, EUROPE_CITIES)
 
 
 EVERGREEN_NICHES: List[Dict[str, str]] = [

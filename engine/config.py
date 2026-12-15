@@ -7,6 +7,7 @@ Contains NO business logic or network I/O.
 """
 
 import os
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
 # ──────────────────────────────────────────────
@@ -26,12 +27,57 @@ LOG_FILE = os.path.join(LOG_DIR, "app.log")
 # ──────────────────────────────────────────────
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY")
 BRAVE_MONTHLY_QUOTA = 1000
+BRAVE_CRON_MONTHLY_CAP = 990
+BRAVE_RENEWAL_DAY = int(os.getenv("BRAVE_RENEWAL_DAY", "1") or "1")
 
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
-SERPAPI_MONTHLY_QUOTA = 250
+SERPAPI_API_KEY_2 = os.getenv("SERPAPI_API_KEY_2")
+SERPAPI_PER_KEY_QUOTA = 250
+SERPAPI_KEY_1_RENEWAL_DAY = int(os.getenv("SERPAPI_KEY_1_RENEWAL_DAY", "3") or "3")
+SERPAPI_KEY_2_RENEWAL_DAY = int(os.getenv("SERPAPI_KEY_2_RENEWAL_DAY", "8") or "8")
 
 HUNTER_API_KEY = os.getenv("HUNTER_API_KEY", "")
 HUNTER_MONTHLY_QUOTA = 50
+HUNTER_RENEWAL_DAY = int(os.getenv("HUNTER_RENEWAL_DAY", "23") or "23")
+
+
+def get_serpapi_keys(
+    primary_key: Optional[str] = None,
+    secondary_key: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Return configured SerpApi key entries in key order (`key1`, `key2`).
+    Never exposes raw secrets in error logs.
+    """
+    k1 = (SERPAPI_API_KEY if primary_key is None else primary_key) or ""
+    k2 = (SERPAPI_API_KEY_2 if secondary_key is None else secondary_key) or ""
+    entries: List[Dict[str, Any]] = []
+    if k1.strip():
+        entries.append(
+            {
+                "id": "key1",
+                "api_key": k1.strip(),
+                "monthly_limit": SERPAPI_PER_KEY_QUOTA,
+                "renewal_day": SERPAPI_KEY_1_RENEWAL_DAY,
+            }
+        )
+    if k2.strip():
+        entries.append(
+            {
+                "id": "key2",
+                "api_key": k2.strip(),
+                "monthly_limit": SERPAPI_PER_KEY_QUOTA,
+                "renewal_day": SERPAPI_KEY_2_RENEWAL_DAY,
+            }
+        )
+    return entries
+
+
+SERPAPI_MONTHLY_QUOTA = SERPAPI_PER_KEY_QUOTA * max(1, len(get_serpapi_keys()))
+SERPAPI_MANUAL_RESERVE = (
+    50 if SERPAPI_MONTHLY_QUOTA >= 500 else min(50, max(0, SERPAPI_MONTHLY_QUOTA // 5))
+)
+SERPAPI_CRON_MONTHLY_CAP = max(0, SERPAPI_MONTHLY_QUOTA - SERPAPI_MANUAL_RESERVE)
 
 # Supabase Shared Multi-Schema Hub Configuration (`shared-apps`, schema `prospectiq`).
 # PUBLISHABLE KEY ONLY — NEVER store or use `service_role` on a shared multi-schema project

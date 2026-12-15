@@ -447,7 +447,7 @@ export default function ScraperView({
           <div className="panel-title">
             <div>
               <h2>Automated target queue</h2>
-              <p>Daily 08:00 UTC schedule · Adaptive novelty &amp; yield ranking</p>
+              <p>Auto-paced 3x/day (US + UK/EU · 450 SerpApi / 990 Brave)</p>
             </div>
             <button onClick={() => (isOwner ? setAddingTarget(!addingTarget) : onRequireAuth())}>
               <CirclePlus size={15} />
