@@ -20,6 +20,8 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from engine import config, database, discovery, extractor, niches_bank, tracker
+from engine import main as app_main
+from engine.models import BusinessLead, ContactEnrichment, LeadScore, RawCandidate, SiteAudit
 
 
 class _FakeHttpResp:
@@ -167,7 +169,7 @@ class TestEarliestRenewalFirstAndLiveSync(unittest.TestCase):
                          {
                              "data": {
                                  "reset_date": "2026-12-23",
-                                 "requests": {"searches": {"used": 39, "available": 11}},
+                                 "requests": {"searches": {"used": 39, "available": 50}},
                              }
                          },
                      ),
@@ -179,6 +181,7 @@ class TestEarliestRenewalFirstAndLiveSync(unittest.TestCase):
         self.assertEqual(snapshot["serpapi"]["monthly_limit"], 500)
         self.assertEqual(snapshot["hunter"]["calls_used"], 39)
         self.assertEqual(snapshot["hunter"]["monthly_limit"], 50)
+        self.assertEqual(snapshot["hunter"]["metadata"]["remaining"], 11)
         self.assertEqual(snapshot["hunter"]["reset_at"], "2026-12-23T00:00:00+00:00")
         self.assertEqual(mock_sync.call_count, 3)
 
@@ -186,6 +189,38 @@ class TestEarliestRenewalFirstAndLiveSync(unittest.TestCase):
         self.assertNotIn("SECRET_SERP_KEY_1", serialized)
         self.assertNotIn("SECRET_SERP_KEY_2", serialized)
         self.assertNotIn("SECRET_HUNTER_KEY", serialized)
+
+    def test_hunter_full_usage_syncs_50_of_50_never_50_of_100(self):
+        with patch.object(config, "SERPAPI_API_KEY", ""), \
+             patch.object(config, "SERPAPI_API_KEY_2", ""), \
+             patch.object(config, "HUNTER_API_KEY", "SECRET_HUNTER_KEY"), \
+             patch.object(
+                 tracker,
+                 "get_quota_snapshot",
+                 return_value={
+                     "serpapi": {"calls_used": 0, "monthly_limit": 500, "metadata": {}},
+                     "brave": {"calls_used": 0, "monthly_limit": 1000, "metadata": {}},
+                     "hunter": {"calls_used": 50, "monthly_limit": 100, "metadata": {}},
+                 },
+             ), \
+             patch.object(tracker, "sync_provider_quota"), \
+             patch(
+                 "engine.stealth.get",
+                 return_value=_FakeHttpResp(
+                     200,
+                     {
+                         "data": {
+                             "reset_date": "2026-12-23",
+                             "requests": {"searches": {"used": 50, "available": 50}},
+                         }
+                     },
+                 ),
+             ):
+            snapshot = tracker.sync_live_provider_quotas()
+
+        self.assertEqual(snapshot["hunter"]["calls_used"], 50)
+        self.assertEqual(snapshot["hunter"]["monthly_limit"], 50)
+        self.assertEqual(snapshot["hunter"]["metadata"]["remaining"], 0)
 
 
 class TestDailyBudgetPacerAndGlobalMarkets(unittest.TestCase):
@@ -283,6 +318,129 @@ class TestDailyBudgetPacerAndGlobalMarkets(unittest.TestCase):
         self.assertNotIn("CREATE TABLE", ver_upper)
         self.assertNotIn("CREATE TEMP TABLE", ver_upper)
         self.assertIn("FROM jsonb_to_recordset(", ver_sql)
+
+
+class TestRun41CrashAndResilienceFixes(unittest.TestCase):
+    def test_discover_contact_urls_skips_malformed_bracketed_href(self):
+        from bs4 import BeautifulSoup
+
+        html = (
+            '<html><body>'
+            '<a href="http://[request-service-menu-url]/">Request Service</a>'
+            '<a href="https://exampleplumber.com/contact">Contact Us</a>'
+            '</body></html>'
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        urls = extractor._discover_contact_urls(
+            soup,
+            base_url="https://exampleplumber.com",
+            site_domain="exampleplumber.com",
+            max_pages=2,
+        )
+        self.assertEqual(urls, ["https://exampleplumber.com/contact"])
+
+    def test_clean_social_url_handles_malformed_bracketed_host(self):
+        bad = "http://[broken-host]/page"
+        self.assertEqual(extractor._clean_social_url(bad), bad)
+
+    def test_main_per_lead_fault_isolation_continues_and_advances_cursor(self):
+        bad_cand = RawCandidate(
+            place_id="p_bad_1",
+            business_name="Broken Template Co",
+            city="Dallas, TX",
+            industry="Plumbing",
+            website_url="https://broken-template.example",
+        )
+        good_cand = RawCandidate(
+            place_id="p_good_2",
+            business_name="Healthy Plumber Co",
+            city="Dallas, TX",
+            industry="Plumbing",
+            website_url=None,
+        )
+        audit = SiteAudit(website_found=False, website_status="NO_WEBSITE", http_status="NO_URL")
+        contacts = ContactEnrichment(email_status="NOT_ATTEMPTED", social_status="NOT_ATTEMPTED")
+        score = LeadScore(
+            opportunity_score=88,
+            pitch_tier="HOT",
+            pitch_angle="NO_WEBSITE",
+            pitch_summary="Hot lead",
+        )
+
+        with patch.object(database, "is_cloud_enabled", return_value=True), \
+             patch.object(database, "init_db"), \
+             patch.object(database, "fetch_next_targets", return_value=[
+                 {"id": "tq-resilience-1", "city": "Dallas, TX", "industry": "Plumbing", "next_page_offset": 0, "max_results_per_run": 20}
+             ]), \
+             patch.object(database, "create_scrape_job", return_value="job-res-1"), \
+             patch.object(database, "update_scrape_job_progress"), \
+             patch.object(database, "finish_scrape_job") as mock_finish, \
+             patch.object(database, "is_duplicate", return_value=False), \
+             patch.object(database, "upsert_lead_with_status", return_value="inserted") as mock_upsert, \
+             patch.object(database, "advance_target_cursor") as mock_advance, \
+             patch.object(database, "record_target_yield"), \
+             patch("engine.discovery.discover_leads", return_value=[bad_cand, good_cand]), \
+             patch("engine.validator.validate_url", return_value=audit), \
+             patch("engine.extractor.extract_contacts", side_effect=[ValueError("'request-service-menu-url' does not appear to be an IPv4 or IPv6 address"), contacts]), \
+             patch("engine.scorer.score_lead", return_value=score):
+            app_main.main(["--live", "--queue", "--queue-limit", "1", "--skip-quota-sync"])
+
+        # Candidate #2 was still persisted and cursor still advanced cleanly
+        mock_upsert.assert_called_once()
+        mock_advance.assert_called_once_with("tq-resilience-1", leads_found=2, page_step=20)
+        finish_kwargs = mock_finish.call_args.kwargs
+        self.assertEqual(finish_kwargs["status"], "PARTIAL")
+        self.assertEqual(finish_kwargs["stats"]["leads_inserted"], 1)
+
+    def test_supabase_payload_strips_nul_bytes_and_clamps_numeric_bounds(self):
+        lead = BusinessLead.model_construct(
+            place_id="p_nul\x00_1",
+            business_name="Acme\x00 Plumbing",
+            city="London, UK",
+            industry="Plumbing",
+            phone=None,
+            address=None,
+            rating=9.9,
+            reviews_count=-5,
+            business_status="OPERATIONAL",
+            is_franchise=False,
+            timestamp="2026-12-20T00:00:00+00:00",
+            website_found=False,
+            website_status="NO_WEBSITE",
+            website_url=None,
+            root_domain=None,
+            http_status=None,
+            has_ssl=None,
+            is_mobile_friendly=None,
+            cms_platform=None,
+            has_analytics=None,
+            has_meta_pixel=None,
+            load_time_ms=-120,
+            email=None,
+            email_status="NOT_ATTEMPTED",
+            email_mx_valid=None,
+            secondary_emails=[],
+            linkedin=None,
+            instagram=None,
+            facebook=None,
+            twitter=None,
+            social_status="NOT_ATTEMPTED",
+            opportunity_score=140,
+            pitch_tier="HOT",
+            pitch_angle="NO_WEBSITE",
+            pitch_summary=None,
+            outreach_status="NEW",
+            outreach_notes="Line\x00One",
+        )
+        payload = database._lead_to_supabase_payload(lead, scrape_job_id="job\x00-1")
+        self.assertEqual(payload["place_id"], "p_nul_1")
+        self.assertEqual(payload["business_name"], "Acme Plumbing")
+        self.assertEqual(payload["outreach_notes"], "LineOne")
+        self.assertEqual(payload["scrape_job_id"], "job-1")
+        self.assertEqual(payload["rating"], 5.0)
+        self.assertEqual(payload["reviews_count"], 0)
+        self.assertEqual(payload["load_time_ms"], 0)
+        self.assertEqual(payload["opportunity_score"], 100)
 
 
 if __name__ == "__main__":

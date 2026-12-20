@@ -669,20 +669,22 @@ def sync_live_provider_quotas() -> Dict[str, Dict[str, Any]]:
                 bucket = reqs.get("searches") or reqs.get("credits") or {}
                 used = max(0, int(bucket.get("used") or 0))
                 available = bucket.get("available")
-                avail_int = (
-                    max(0, int(available))
-                    if available is not None
-                    else max(0, config.HUNTER_MONTHLY_QUOTA - used)
-                )
+                # Hunter.io `/v2/account` reports `available` as the TOTAL monthly allowance
+                # (e.g. 50), NOT remaining credits.
                 limit = (
-                    max(config.HUNTER_MONTHLY_QUOTA, used + avail_int)
-                    if (used + avail_int) > 0
+                    max(1, int(available))
+                    if available is not None and int(available) > 0
                     else config.HUNTER_MONTHLY_QUOTA
                 )
+                remaining = max(0, limit - used)
                 reset_iso = _parse_reset_iso(
                     data.get("reset_date"), config.HUNTER_RENEWAL_DAY
                 )
-                hunter_meta = {"available": avail_int, "refund_unbilled": True}
+                hunter_meta = {
+                    "remaining": remaining,
+                    "available": limit,
+                    "refund_unbilled": True,
+                }
                 sync_provider_quota(
                     provider="hunter",
                     calls_used=used,

@@ -245,13 +245,16 @@ def verify_email_mx(email: Optional[str]) -> Optional[bool]:
 
 
 def _clean_social_url(url: str) -> str:
-    parsed = urllib.parse.urlsplit(url.strip())
-    host = (parsed.hostname or "").lower()
-    for prefix in ("www.", "m.", "mobile."):
-        if host.startswith(prefix):
-            host = host[len(prefix) :]
-    clean = urllib.parse.urlunsplit(("https", host or parsed.netloc, parsed.path, "", ""))
-    return clean.rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+        host = (parsed.hostname or "").lower()
+        for prefix in ("www.", "m.", "mobile."):
+            if host.startswith(prefix):
+                host = host[len(prefix) :]
+        clean = urllib.parse.urlunsplit(("https", host or parsed.netloc, parsed.path, "", ""))
+        return clean.rstrip("/")
+    except Exception:
+        return url.strip()
 
 
 def _is_valid_social_link(platform: str, href: str) -> bool:
@@ -403,13 +406,18 @@ def _discover_contact_urls(
         href = str(a_tag["href"]).strip()
         if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
             continue
-        full_url = urllib.parse.urljoin(base_url, href).split("#")[0].rstrip("/")
-        if full_url in seen:
-            continue
-        if _extract_domain(full_url) != site_domain:
+        try:
+            full_url = urllib.parse.urljoin(base_url, href).split("#")[0].rstrip("/")
+            if full_url in seen:
+                continue
+            if _extract_domain(full_url) != site_domain:
+                continue
+            parsed_path = urllib.parse.urlsplit(full_url).path
+        except ValueError as exc:
+            log.debug(f"Skipping malformed href '{href}' on {base_url}: {exc}")
             continue
 
-        path_and_text = f"{urllib.parse.urlsplit(full_url).path} {a_tag.get_text(' ', strip=True)}".lower()
+        path_and_text = f"{parsed_path} {a_tag.get_text(' ', strip=True)}".lower()
         priority = 0
         if "contact" in path_and_text:
             priority = 10
@@ -427,9 +435,12 @@ def _discover_contact_urls(
 
     # Gentle single fallback if homepage had zero contact links (e.g. JS menu)
     if not discovered:
-        parsed = urllib.parse.urlsplit(base_url)
-        origin = f"{parsed.scheme}://{parsed.netloc}"
-        discovered.append(urllib.parse.urljoin(origin, "/contact"))
+        try:
+            parsed = urllib.parse.urlsplit(base_url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            discovered.append(urllib.parse.urljoin(origin, "/contact"))
+        except ValueError as exc:
+            log.debug(f"Skipping fallback /contact URL for malformed base '{base_url}': {exc}")
 
     return discovered
 

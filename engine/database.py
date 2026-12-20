@@ -254,49 +254,91 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _clean_str(val: Optional[str]) -> Optional[str]:
+    """Strip PostgreSQL-invalid NUL bytes (\\x00) from text fields before JSONB serialization."""
+    if val is None:
+        return None
+    return str(val).replace("\x00", "")
+
+
+def _is_transient_supabase_error(exc: Exception) -> bool:
+    """Detect transient transport/session errors worth a single client reconnect retry."""
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    tokens = (
+        "remoteprotocolerror",
+        "readerror",
+        "connecterror",
+        "readtimeout",
+        "connectionreseterror",
+        "brokenpipeerror",
+        "jwt expired",
+        "server disconnected",
+        "connection terminated",
+        "502",
+        "503",
+        "504",
+    )
+    return any(tok in name or tok in msg for tok in tokens)
+
+
 def _lead_to_supabase_payload(
     lead: BusinessLead,
     scrape_job_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Serialize a strict BusinessLead contract into the JSONB payload expected by prospectiq.upsert_lead."""
-    root_domain = lead.root_domain or _extract_root_domain(lead.website_url)
+    root_domain = _clean_str(lead.root_domain or _extract_root_domain(lead.website_url))
+    clamped_rating: Optional[float] = None
+    if lead.rating is not None:
+        try:
+            clamped_rating = round(max(0.0, min(5.0, float(lead.rating))), 1)
+        except (TypeError, ValueError):
+            clamped_rating = None
+
+    clamped_load_time: Optional[int] = None
+    if lead.load_time_ms is not None:
+        try:
+            clamped_load_time = max(0, int(lead.load_time_ms))
+        except (TypeError, ValueError):
+            clamped_load_time = None
+
     payload: Dict[str, Any] = {
-        "place_id": lead.place_id,
-        "business_name": lead.business_name.strip(),
-        "city": lead.city.strip(),
-        "industry": lead.industry.strip(),
-        "phone": lead.phone,
-        "address": lead.address,
-        "rating": lead.rating,
-        "reviews_count": lead.reviews_count,
-        "business_status": lead.business_status,
+        "place_id": _clean_str(lead.place_id),
+        "business_name": (_clean_str(lead.business_name) or "").strip(),
+        "city": (_clean_str(lead.city) or "").strip(),
+        "industry": (_clean_str(lead.industry) or "").strip(),
+        "phone": _clean_str(lead.phone),
+        "address": _clean_str(lead.address),
+        "rating": clamped_rating,
+        "reviews_count": max(0, int(lead.reviews_count or 0)),
+        "business_status": _clean_str(lead.business_status),
         "is_franchise": lead.is_franchise,
-        "website_status": lead.website_status,
-        "website_url": lead.website_url,
+        "website_status": _clean_str(lead.website_status),
+        "website_url": _clean_str(lead.website_url),
         "root_domain": root_domain,
-        "http_status": lead.http_status,
+        "http_status": _clean_str(lead.http_status),
         "has_ssl": lead.has_ssl,
         "is_mobile_friendly": lead.is_mobile_friendly,
-        "cms_platform": lead.cms_platform,
+        "cms_platform": _clean_str(lead.cms_platform),
         "has_analytics": lead.has_analytics,
         "has_meta_pixel": lead.has_meta_pixel,
-        "load_time_ms": lead.load_time_ms,
-        "email": lead.email,
-        "email_status": lead.email_status,
+        "load_time_ms": clamped_load_time,
+        "email": _clean_str(lead.email),
+        "email_status": _clean_str(lead.email_status),
         "email_mx_valid": lead.email_mx_valid,
-        "secondary_emails": list(lead.secondary_emails),
-        "linkedin": lead.linkedin,
-        "instagram": lead.instagram,
-        "facebook": lead.facebook,
-        "twitter": lead.twitter,
-        "social_status": lead.social_status,
-        "opportunity_score": lead.opportunity_score,
-        "pitch_tier": lead.pitch_tier,
-        "pitch_angle": lead.pitch_angle,
-        "pitch_summary": lead.pitch_summary,
-        "outreach_status": lead.outreach_status,
-        "outreach_notes": lead.outreach_notes,
-        "scrape_job_id": scrape_job_id,
+        "secondary_emails": [_clean_str(e) or "" for e in lead.secondary_emails if e],
+        "linkedin": _clean_str(lead.linkedin),
+        "instagram": _clean_str(lead.instagram),
+        "facebook": _clean_str(lead.facebook),
+        "twitter": _clean_str(lead.twitter),
+        "social_status": _clean_str(lead.social_status),
+        "opportunity_score": max(0, min(100, int(lead.opportunity_score or 0))),
+        "pitch_tier": _clean_str(lead.pitch_tier),
+        "pitch_angle": _clean_str(lead.pitch_angle),
+        "pitch_summary": _clean_str(lead.pitch_summary),
+        "outreach_status": _clean_str(lead.outreach_status),
+        "outreach_notes": _clean_str(lead.outreach_notes) or "",
+        "scrape_job_id": _clean_str(scrape_job_id),
     }
     return payload
 
@@ -479,41 +521,51 @@ def is_duplicate(
     domain = _extract_root_domain(website_url)
 
     if _use_supabase(db_path):
-        schema = get_supabase_schema_client()
-        if place_id:
+        def _cloud_dup_check() -> bool:
+            schema = get_supabase_schema_client()
+            if place_id:
+                resp = (
+                    schema.table("leads")
+                    .select("id")
+                    .eq("place_id", place_id)
+                    .limit(1)
+                    .execute()
+                )
+                if resp.data:
+                    return True
+
             resp = (
                 schema.table("leads")
                 .select("id")
-                .eq("place_id", place_id)
+                .ilike("business_name", _escape_ilike(business_name.strip()))
+                .ilike("city", _escape_ilike(city.strip()))
                 .limit(1)
                 .execute()
             )
             if resp.data:
                 return True
 
-        resp = (
-            schema.table("leads")
-            .select("id")
-            .ilike("business_name", _escape_ilike(business_name.strip()))
-            .ilike("city", _escape_ilike(city.strip()))
-            .limit(1)
-            .execute()
-        )
-        if resp.data:
-            return True
+            if domain:
+                resp = (
+                    schema.table("leads")
+                    .select("id")
+                    .eq("root_domain", domain.lower())
+                    .limit(1)
+                    .execute()
+                )
+                if resp.data:
+                    return True
 
-        if domain:
-            resp = (
-                schema.table("leads")
-                .select("id")
-                .eq("root_domain", domain.lower())
-                .limit(1)
-                .execute()
-            )
-            if resp.data:
-                return True
+            return False
 
-        return False
+        try:
+            return _cloud_dup_check()
+        except Exception as exc:
+            if not _is_transient_supabase_error(exc):
+                raise
+            log.warning(f"Transient Supabase error during is_duplicate; reconnecting once: {exc}")
+            reset_supabase_client()
+            return _cloud_dup_check()
 
     init_db(db_path)
     with closing(sqlite3.connect(db_path)) as conn:
@@ -565,13 +617,24 @@ def upsert_lead_with_status(
     Preserves existing verified contacts and agency CRM notes on re-enrichment.
     """
     if _use_supabase(db_path):
-        schema = get_supabase_schema_client()
         payload = _lead_to_supabase_payload(lead, scrape_job_id=scrape_job_id)
-        resp = schema.rpc("upsert_lead", {"p_lead": payload}).execute()
-        outcome = str(resp.data or "updated").strip()
-        if outcome == "skipped_domain_dup":
-            log.info(f"Domain duplicate skipped on cloud upsert: {payload.get('root_domain')}")
-        return outcome
+
+        def _cloud_upsert() -> str:
+            schema = get_supabase_schema_client()
+            resp = schema.rpc("upsert_lead", {"p_lead": payload}).execute()
+            outcome = str(resp.data or "updated").strip()
+            if outcome == "skipped_domain_dup":
+                log.info(f"Domain duplicate skipped on cloud upsert: {payload.get('root_domain')}")
+            return outcome
+
+        try:
+            return _cloud_upsert()
+        except Exception as exc:
+            if not _is_transient_supabase_error(exc):
+                raise
+            log.warning(f"Transient Supabase error during upsert_lead; reconnecting once: {exc}")
+            reset_supabase_client()
+            return _cloud_upsert()
 
     init_db(db_path)
     root_domain = lead.root_domain or _extract_root_domain(lead.website_url)
