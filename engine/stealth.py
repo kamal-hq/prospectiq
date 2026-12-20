@@ -499,7 +499,14 @@ def _execute_get(
             headers = getattr(resp, "headers", None) or {}
             location = headers.get("location") or headers.get("Location") if hasattr(headers, "get") else None
             if location:
-                next_url = urllib.parse.urljoin(effective_url, str(location).strip())
+                raw_location = str(location).strip()
+                try:
+                    next_url = urllib.parse.urljoin(effective_url, raw_location)
+                except ValueError as exc:
+                    logger.warning(
+                        f"Ignoring malformed redirect Location on {redact_url(effective_url)}: {exc}"
+                    )
+                    return resp
                 logger.debug(
                     f"Following redirect hop {hop + 1}/{MAX_REDIRECT_HOPS} -> {redact_url(next_url)}"
                 )

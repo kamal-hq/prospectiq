@@ -608,115 +608,122 @@ def main(argv: Optional[List[str]] = None) -> None:
             )
             render_progress_bar(idx, total_candidates, candidate.business_name)
 
-            # 1. Pre-Scrape Deduplication across place_id, (name, city), AND root_domain
-            if database.is_duplicate(
-                business_name=candidate.business_name,
-                city=candidate.city,
-                place_id=candidate.place_id,
-                website_url=candidate.website_url,
-            ):
-                log.info(
-                    f"Pre-scrape duplicate skipped: '{candidate.business_name}' in '{candidate.city}'."
+            try:
+                # 1. Pre-Scrape Deduplication across place_id, (name, city), AND root_domain
+                if database.is_duplicate(
+                    business_name=candidate.business_name,
+                    city=candidate.city,
+                    place_id=candidate.place_id,
+                    website_url=candidate.website_url,
+                ):
+                    log.info(
+                        f"Pre-scrape duplicate skipped: '{candidate.business_name}' in '{candidate.city}'."
+                    )
+                    summary["skipped_duplicates"] += 1
+                    if cand_target_id and cand_target_id in per_target_stats:
+                        per_target_stats[cand_target_id]["duplicates"] += 1
+                    database.update_scrape_job_progress(job_id, summary)
+                    continue
+
+                summary["total_processed"] += 1
+
+                # 2. Web Presence Validation + Digital Health Audit (returns HTML body)
+                audit = validator.validate_url(candidate.website_url)
+                if audit.website_status == "LIVE":
+                    summary["website_live"] += 1
+                elif audit.website_status == "WAF_PROTECTED":
+                    summary["website_waf"] += 1
+                else:
+                    summary["website_missing"] += 1
+
+                # 3. Free-First Contact & Social Extraction (reuses audit.html_body!)
+                contacts = extractor.extract_contacts(
+                    audit=audit,
+                    business_name=candidate.business_name,
+                    city=candidate.city,
+                    prefilled_socials=candidate.prefilled_socials,
                 )
-                summary["skipped_duplicates"] += 1
-                if cand_target_id and cand_target_id in per_target_stats:
-                    per_target_stats[cand_target_id]["duplicates"] += 1
+
+                # 4. Deterministic Agency Opportunity Scoring & Pitch Angle
+                score_result = scorer.score_lead(candidate, audit, contacts)
+
+                if score_result.pitch_tier == "HOT":
+                    summary["hot_pitches"] += 1
+                elif score_result.pitch_tier == "WARM":
+                    summary["warm_pitches"] += 1
+                if contacts.email:
+                    summary["email_found"] += 1
+                    if contacts.email_mx_valid:
+                        summary["email_mx_valid"] += 1
+                if any([contacts.linkedin, contacts.instagram, contacts.facebook, contacts.twitter]):
+                    summary["socials_found"] += 1
+                if contacts.email_status == "BLOCKED" or contacts.social_status == "BLOCKED":
+                    summary["blocked"] += 1
+                if contacts.email_status == "QUOTA_EXHAUSTED":
+                    summary["quota_exhausted"] += 1
+
+                # 5. Assemble Strict BusinessLead Data Contract
+                best_phone = candidate.phone or contacts.extracted_phone
+                lead = BusinessLead(
+                    place_id=candidate.place_id,
+                    business_name=candidate.business_name,
+                    city=candidate.city,
+                    industry=candidate.industry,
+                    phone=best_phone,
+                    address=candidate.address,
+                    rating=candidate.rating,
+                    reviews_count=candidate.reviews_count,
+                    business_status=candidate.business_status,
+                    is_franchise=candidate.is_franchise,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    website_found=audit.website_found,
+                    website_status=audit.website_status,
+                    website_url=audit.website_url,
+                    root_domain=audit.root_domain,
+                    http_status=audit.http_status,
+                    has_ssl=audit.has_ssl,
+                    is_mobile_friendly=audit.is_mobile_friendly,
+                    cms_platform=audit.cms_platform,
+                    has_analytics=audit.has_analytics,
+                    has_meta_pixel=audit.has_meta_pixel,
+                    load_time_ms=audit.load_time_ms,
+                    email=contacts.email,
+                    email_status=contacts.email_status,
+                    email_mx_valid=contacts.email_mx_valid,
+                    secondary_emails=contacts.secondary_emails,
+                    linkedin=contacts.linkedin,
+                    instagram=contacts.instagram,
+                    facebook=contacts.facebook,
+                    twitter=contacts.twitter,
+                    social_status=contacts.social_status,
+                    opportunity_score=score_result.opportunity_score,
+                    pitch_tier=score_result.pitch_tier,
+                    pitch_angle=score_result.pitch_angle,
+                    pitch_summary=score_result.pitch_summary,
+                )
+
+                # 6. Persist via True UPSERT (Supabase RPC or SQLite)
+                outcome = database.upsert_lead_with_status(lead, scrape_job_id=job_id)
+                if outcome == "inserted":
+                    summary["leads_inserted"] += 1
+                    if cand_target_id and cand_target_id in per_target_stats:
+                        per_target_stats[cand_target_id]["inserted"] += 1
+                elif outcome == "updated":
+                    summary["leads_updated"] += 1
+                    if cand_target_id and cand_target_id in per_target_stats:
+                        per_target_stats[cand_target_id]["updated"] += 1
+                else:
+                    summary["skipped_duplicates"] += 1
+                    if cand_target_id and cand_target_id in per_target_stats:
+                        per_target_stats[cand_target_id]["duplicates"] += 1
+
                 database.update_scrape_job_progress(job_id, summary)
+            except Exception as exc:
+                msg = f"Lead evaluation error for '{candidate.business_name}' in '{candidate.city}': {exc}"
+                log.error(msg)
+                if len(errors) < 25:
+                    errors.append(msg)
                 continue
-
-            summary["total_processed"] += 1
-
-            # 2. Web Presence Validation + Digital Health Audit (returns HTML body)
-            audit = validator.validate_url(candidate.website_url)
-            if audit.website_status == "LIVE":
-                summary["website_live"] += 1
-            elif audit.website_status == "WAF_PROTECTED":
-                summary["website_waf"] += 1
-            else:
-                summary["website_missing"] += 1
-
-            # 3. Free-First Contact & Social Extraction (reuses audit.html_body!)
-            contacts = extractor.extract_contacts(
-                audit=audit,
-                business_name=candidate.business_name,
-                city=candidate.city,
-                prefilled_socials=candidate.prefilled_socials,
-            )
-
-            # 4. Deterministic Agency Opportunity Scoring & Pitch Angle
-            score_result = scorer.score_lead(candidate, audit, contacts)
-
-            if score_result.pitch_tier == "HOT":
-                summary["hot_pitches"] += 1
-            elif score_result.pitch_tier == "WARM":
-                summary["warm_pitches"] += 1
-            if contacts.email:
-                summary["email_found"] += 1
-                if contacts.email_mx_valid:
-                    summary["email_mx_valid"] += 1
-            if any([contacts.linkedin, contacts.instagram, contacts.facebook, contacts.twitter]):
-                summary["socials_found"] += 1
-            if contacts.email_status == "BLOCKED" or contacts.social_status == "BLOCKED":
-                summary["blocked"] += 1
-            if contacts.email_status == "QUOTA_EXHAUSTED":
-                summary["quota_exhausted"] += 1
-
-            # 5. Assemble Strict BusinessLead Data Contract
-            best_phone = candidate.phone or contacts.extracted_phone
-            lead = BusinessLead(
-                place_id=candidate.place_id,
-                business_name=candidate.business_name,
-                city=candidate.city,
-                industry=candidate.industry,
-                phone=best_phone,
-                address=candidate.address,
-                rating=candidate.rating,
-                reviews_count=candidate.reviews_count,
-                business_status=candidate.business_status,
-                is_franchise=candidate.is_franchise,
-                timestamp=datetime.now(timezone.utc).isoformat(),
-                website_found=audit.website_found,
-                website_status=audit.website_status,
-                website_url=audit.website_url,
-                root_domain=audit.root_domain,
-                http_status=audit.http_status,
-                has_ssl=audit.has_ssl,
-                is_mobile_friendly=audit.is_mobile_friendly,
-                cms_platform=audit.cms_platform,
-                has_analytics=audit.has_analytics,
-                has_meta_pixel=audit.has_meta_pixel,
-                load_time_ms=audit.load_time_ms,
-                email=contacts.email,
-                email_status=contacts.email_status,
-                email_mx_valid=contacts.email_mx_valid,
-                secondary_emails=contacts.secondary_emails,
-                linkedin=contacts.linkedin,
-                instagram=contacts.instagram,
-                facebook=contacts.facebook,
-                twitter=contacts.twitter,
-                social_status=contacts.social_status,
-                opportunity_score=score_result.opportunity_score,
-                pitch_tier=score_result.pitch_tier,
-                pitch_angle=score_result.pitch_angle,
-                pitch_summary=score_result.pitch_summary,
-            )
-
-            # 6. Persist via True UPSERT (Supabase RPC or SQLite)
-            outcome = database.upsert_lead_with_status(lead, scrape_job_id=job_id)
-            if outcome == "inserted":
-                summary["leads_inserted"] += 1
-                if cand_target_id and cand_target_id in per_target_stats:
-                    per_target_stats[cand_target_id]["inserted"] += 1
-            elif outcome == "updated":
-                summary["leads_updated"] += 1
-                if cand_target_id and cand_target_id in per_target_stats:
-                    per_target_stats[cand_target_id]["updated"] += 1
-            else:
-                summary["skipped_duplicates"] += 1
-                if cand_target_id and cand_target_id in per_target_stats:
-                    per_target_stats[cand_target_id]["duplicates"] += 1
-
-            database.update_scrape_job_progress(job_id, summary)
 
         # Advance pagination cursors and record adaptive yield telemetry per target
         for rec in query_records:
