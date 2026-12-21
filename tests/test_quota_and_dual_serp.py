@@ -270,6 +270,35 @@ class TestDailyBudgetPacerAndGlobalMarkets(unittest.TestCase):
         self.assertEqual(budget_capped["serpapi_targets"], 0)
         self.assertEqual(budget_capped["brave_targets"], 0)
 
+    def test_dec21_catchup_pacing_6x_per_day(self):
+        dec21 = datetime(2026, 12, 21, 13, 12, tzinfo=timezone.utc)
+        snap = {
+            "serpapi": {
+                "calls_used": 126,
+                "monthly_limit": 500,
+                "metadata": {
+                    "keys": {
+                        "key1": {"used": 123, "limit": 250, "left": 127, "renewal_day": 3},
+                        "key2": {"used": 3, "limit": 250, "left": 247, "renewal_day": 8},
+                    }
+                },
+            },
+            "brave": {"calls_used": 213, "monthly_limit": 1000, "metadata": {}},
+        }
+        budget = tracker.compute_run_budget(
+            usage_snapshot=snap,
+            runs_per_day=6,
+            serpapi_total_limit=500,
+            now=dec21,
+        )
+        # Brave needs ~74/day across 6 runs/day -> >=12/run; SerpApi needs ~21/day -> >=4/run
+        self.assertGreaterEqual(budget["brave_targets"], 12)
+        self.assertLessEqual(budget["brave_targets"], 18)
+        self.assertGreaterEqual(budget["serpapi_targets"], 4)
+        self.assertLessEqual(budget["serpapi_targets"], 10)
+        self.assertEqual(budget["serpapi_auto_cap"], 450)
+        self.assertEqual(budget["brave_auto_cap"], 990)
+
     def test_global_markets_sync_and_us_europe_rotation(self):
         self.assertEqual(len(niches_bank.US_CITIES), 20)
         self.assertEqual(len(niches_bank.EUROPE_CITIES), 24)

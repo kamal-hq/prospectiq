@@ -235,7 +235,7 @@ class TestMainManualAutoCursorAndCooldown(unittest.TestCase):
                 "id": "tq-dallas-roofing",
                 "city": "Dallas, TX",
                 "industry": "Roofing",
-                "next_page_offset": 40,
+                "next_page_offset": 20,
                 "cooldown_until": None,
                 "exhausted": False,
                 "priority": 3,
@@ -268,12 +268,12 @@ class TestMainManualAutoCursorAndCooldown(unittest.TestCase):
                 "--trigger-source", "MANUAL_UI",
             ])
 
-        # Cooled-down Houston/Roofing was skipped; only Dallas/Roofing ran starting at offset=40
+        # Cooled-down Houston/Roofing was skipped; only Dallas/Roofing ran starting at offset=20
         mock_discover.assert_called_once_with(
             city="Dallas, TX",
             industry="Roofing",
             max_results=20,
-            start=40,
+            start=20,
         )
         mock_advance.assert_called_once_with("tq-dallas-roofing", leads_found=2, page_step=20)
         mock_record_yield.assert_called_once()
@@ -442,6 +442,67 @@ class TestEvergreenNichesBankAndProposals(unittest.TestCase):
         self.assertNotIn("CREATE TABLE", ver_upper)
         self.assertNotIn("CREATE TEMP TABLE", ver_upper)
         self.assertIn("FROM jsonb_to_recordset(", ver_sql)
+
+    def test_page4_depth_cap_and_page3_deep_low_yield_exit(self):
+        fixed_now = datetime(2026, 12, 21, 13, 0, tzinfo=timezone.utc)
+
+        # Page 4 (offset=60): stops advancing and marks exhausted with 30-day cooldown
+        page4 = database.compute_target_yield_update(
+            current_row={"priority": 4, "next_page_offset": 60, "consecutive_low_yield": 0},
+            discovered=20,
+            inserted=10,
+            updated=0,
+            duplicates=10,
+            requested_max=20,
+            now=fixed_now,
+        )
+        self.assertTrue(page4["exhausted"])
+        self.assertEqual(page4["page_step"], 0)
+        self.assertEqual(
+            page4["cooldown_until"],
+            (fixed_now + timedelta(days=30)).isoformat(),
+        )
+
+        # Page 3 (offset=40) with 75% duplicates: immediate 14-day cooldown & page_step=0
+        page3 = database.compute_target_yield_update(
+            current_row={"priority": 4, "next_page_offset": 40, "consecutive_low_yield": 0},
+            discovered=20,
+            inserted=5,
+            updated=0,
+            duplicates=15,
+            requested_max=20,
+            now=fixed_now,
+        )
+        self.assertFalse(page3["exhausted"])
+        self.assertEqual(page3["page_step"], 0)
+        self.assertGreaterEqual(page3["consecutive_low_yield"], 2)
+        self.assertEqual(
+            page3["cooldown_until"],
+            (fixed_now + timedelta(days=14)).isoformat(),
+        )
+
+    def test_rank_target_queue_diversifies_cities_and_industries(self):
+        rows = [
+            {"id": "p1", "city": "Houston, TX", "industry": "Plumbing", "last_scraped_at": None, "priority": 1},
+            {"id": "p2", "city": "London, UK", "industry": "Plumbing", "last_scraped_at": None, "priority": 2},
+            {"id": "p3", "city": "Berlin, Germany", "industry": "Plumbing", "last_scraped_at": None, "priority": 3},
+            {"id": "p4", "city": "Houston, TX", "industry": "HVAC", "last_scraped_at": None, "priority": 4},
+            {"id": "r1", "city": "Austin, TX", "industry": "Roofing", "last_scraped_at": None, "priority": 5},
+            {"id": "d1", "city": "Paris, France", "industry": "Dentists", "last_scraped_at": None, "priority": 5},
+        ]
+        selected = database.rank_target_queue(rows, limit=3)
+        self.assertEqual([r["id"] for r in selected], ["p1", "r1", "d1"])
+        self.assertEqual(len({r["city"] for r in selected}), 3)
+        self.assertEqual(len({r["industry"] for r in selected}), 3)
+
+    def test_suggest_fresh_targets_rotates_diagonally_across_verticals_and_cities(self):
+        suggestions = niches_bank.suggest_fresh_targets(existing_pairs=[], limit=9)
+        self.assertEqual(len(suggestions), 9)
+        self.assertEqual(len({s["city"] for s in suggestions}), 9)
+        self.assertEqual(len({s["industry"] for s in suggestions}), 9)
+        self.assertEqual(len({s["vertical"] for s in suggestions}), 9)
+        self.assertTrue(any(s["city"] in niches_bank.US_CITIES for s in suggestions))
+        self.assertTrue(any(s["city"] in niches_bank.EUROPE_CITIES for s in suggestions))
 
 
 if __name__ == "__main__":
