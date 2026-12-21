@@ -2,9 +2,9 @@ name: ProspectIQ Auto-Scraper
 
 on:
   schedule:
-    # 3 balanced daily UTC runs: auto-paces ~450 SerpApi (reserving 50 manual),
+    # 6 balanced daily UTC runs (every 4h): auto-paces ~450 SerpApi (reserving 50 manual),
     # ~990 Brave Search, and 50 Hunter.io across US + UK/Europe markets.
-    - cron: "0 0,8,16 * * *"
+    - cron: "0 */4 * * *"
 
   workflow_dispatch:
     inputs:
@@ -129,7 +129,7 @@ jobs:
                   "--queue",
                   "--auto-pace",
                   "--auto-replenish",
-                  "--runs-per-day", "3",
+                  "--runs-per-day", "6",
                   "--trigger-source", "CRON",
               ])
           else:
