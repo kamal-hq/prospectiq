@@ -78,7 +78,7 @@ export default function Sidebar({
               <span className="status-dot" /> {hasRunningJob ? "Worker active" : "Worker online"}
             </div>
             <p>Next auto-scrape</p>
-            <strong>Daily · 08:00 UTC</strong>
+            <strong>Every 4h · Auto-paced</strong>
           </div>
         )}
         <button
