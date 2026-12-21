@@ -308,6 +308,31 @@ def search_niches(query: str, vertical: Optional[str] = None) -> List[Dict[str, 
     ]
 
 
+def _interleave_by_vertical(niches: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Round-robin niches across verticals so consecutive suggestions span distinct industries."""
+    buckets: Dict[str, List[Dict[str, str]]] = {}
+    order: List[str] = []
+    for item in niches:
+        vertical = item["vertical"]
+        if vertical not in buckets:
+            buckets[vertical] = []
+            order.append(vertical)
+        buckets[vertical].append(item)
+
+    interleaved: List[Dict[str, str]] = []
+    idx = 0
+    while True:
+        added = False
+        for vertical in order:
+            if idx < len(buckets[vertical]):
+                interleaved.append(buckets[vertical][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return interleaved
+
+
 def suggest_fresh_targets(
     existing_pairs: Iterable[Tuple[str, str]],
     cities: Optional[List[str]] = None,
@@ -315,8 +340,9 @@ def suggest_fresh_targets(
     vertical: Optional[str] = None,
 ) -> List[Dict[str, str]]:
     """
-    Suggest unscraped `(city, industry)` pairs from the Evergreen Niches Bank,
-    prioritizing `HIGH` ticket tiers across target cities.
+    Suggest unscraped `(city, industry)` pairs diagonally across all verticals
+    and interleaved US + UK/Europe cities so consecutive targets never cluster
+    on one niche or one city while still prioritizing `HIGH` ticket tiers first.
     """
     seen = {
         (str(c or "").strip().lower(), str(n or "").strip().lower())
@@ -326,32 +352,36 @@ def suggest_fresh_targets(
     if not city_pool:
         return []
 
-    niche_pool = get_niches_by_vertical(vertical)
-    # Prioritize HIGH ticket tier first, preserving original curation order within tier
-    prioritized_niches = sorted(
-        niche_pool,
-        key=lambda item: 0 if item.get("ticket_tier") == "HIGH" else 1,
-    )
-
-    suggestions: List[Dict[str, str]] = []
     max_suggestions = max(0, int(limit))
     if max_suggestions == 0:
         return []
 
-    for niche in prioritized_niches:
-        for city in city_pool:
-            key = (city.lower(), niche["name"].lower())
-            if key in seen:
-                continue
-            seen.add(key)
-            suggestions.append(
-                {
-                    "city": city,
-                    "industry": niche["name"],
-                    "vertical": niche["vertical"],
-                    "ticket_tier": niche["ticket_tier"],
-                }
-            )
-            if len(suggestions) >= max_suggestions:
-                return suggestions
+    niche_pool = get_niches_by_vertical(vertical)
+    high_tier = _interleave_by_vertical([n for n in niche_pool if n.get("ticket_tier") == "HIGH"])
+    medium_tier = _interleave_by_vertical([n for n in niche_pool if n.get("ticket_tier") != "HIGH"])
+
+    suggestions: List[Dict[str, str]] = []
+    c_count = len(city_pool)
+    for tier_niches in (high_tier, medium_tier):
+        n_count = len(tier_niches)
+        if n_count == 0:
+            continue
+        for round_shift in range(c_count):
+            for step in range(n_count):
+                niche = tier_niches[step]
+                city = city_pool[(step + round_shift) % c_count]
+                key = (city.lower(), niche["name"].lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                suggestions.append(
+                    {
+                        "city": city,
+                        "industry": niche["name"],
+                        "vertical": niche["vertical"],
+                        "ticket_tier": niche["ticket_tier"],
+                    }
+                )
+                if len(suggestions) >= max_suggestions:
+                    return suggestions
     return suggestions
