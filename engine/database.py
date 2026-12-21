@@ -1034,6 +1034,10 @@ LOW_NEW_LEADS_THRESHOLD = 1
 CONSECUTIVE_LOW_YIELD_LIMIT = 2
 COOLDOWN_DAYS_HIGH_DUP = 14
 COOLDOWN_DAYS_EXHAUSTED = 30
+MAX_PAGE_OFFSET = 60
+DEEP_PAGE_OFFSET = 40
+DEEP_PAGE_DUP_THRESHOLD = 0.70
+DEEP_PAGE_LOW_NEW_THRESHOLD = 2
 MAX_PRIORITY = 10
 MIN_PRIORITY = 1
 
@@ -1093,12 +1097,19 @@ def compute_target_yield_update(
 
     prev_streak = int(current_row.get("consecutive_low_yield") or 0)
     current_priority = int(current_row.get("priority") or 5)
+    current_offset = int(current_row.get("next_page_offset") or 0)
     dup_rate = round(dups / disc, 4) if disc > 0 else 1.0
 
-    # End-of-results exhaustion: empty Maps page or tiny tail page of 100% duplicates.
-    # Single productive leads (e.g. discovered=1, inserted=1) do NOT mark exhausted.
+    # End-of-results exhaustion: empty Maps page, tiny 100%-duplicate tail, or Page 4 depth cap.
+    # Single productive leads on Pages 1-3 (e.g. discovered=1, inserted=1) do NOT mark exhausted.
     exhausted = (disc == 0) or (disc < 3 and dups == disc)
-    is_low_yield = exhausted or (
+    depth_reached = current_offset >= MAX_PAGE_OFFSET
+    deep_low_yield = (
+        current_offset >= DEEP_PAGE_OFFSET
+        and disc > 0
+        and (dup_rate >= DEEP_PAGE_DUP_THRESHOLD or ins <= DEEP_PAGE_LOW_NEW_THRESHOLD)
+    )
+    is_low_yield = exhausted or depth_reached or deep_low_yield or (
         disc > 0 and (dup_rate >= HIGH_DUP_RATE_THRESHOLD or ins <= LOW_NEW_LEADS_THRESHOLD)
     )
 
@@ -1112,21 +1123,29 @@ def compute_target_yield_update(
     cooldown_until: Optional[str] = None
     next_priority = current_priority
 
-    if exhausted:
+    if exhausted or depth_reached:
+        exhausted = True
         cooldown_until = (current_now + timedelta(days=COOLDOWN_DAYS_EXHAUSTED)).isoformat()
         next_priority = min(MAX_PRIORITY, current_priority + 3)
+        page_step = 0
+    elif deep_low_yield:
+        consecutive_low_yield = max(consecutive_low_yield, CONSECUTIVE_LOW_YIELD_LIMIT)
+        cooldown_until = (current_now + timedelta(days=COOLDOWN_DAYS_HIGH_DUP)).isoformat()
+        next_priority = min(MAX_PRIORITY, current_priority + 2)
+        page_step = 0
     elif consecutive_low_yield >= CONSECUTIVE_LOW_YIELD_LIMIT:
         cooldown_until = (current_now + timedelta(days=COOLDOWN_DAYS_HIGH_DUP)).isoformat()
         next_priority = min(MAX_PRIORITY, current_priority + 2)
+        page_step = 20 if disc > 0 else 0
     elif dup_rate <= 0.30 and ins >= 3:
         cooldown_until = None
         exhausted = False
         next_priority = max(MIN_PRIORITY, current_priority - 1)
+        page_step = 20 if disc > 0 else 0
     else:
         cooldown_until = None
         exhausted = False
-
-    page_step = 20 if (disc > 0 and not exhausted) else 0
+        page_step = 20 if disc > 0 else 0
 
     return {
         "last_discovered_count": disc,
@@ -1147,13 +1166,18 @@ def rank_target_queue(
     now: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Filter out cooled-down/exhausted targets and rank remaining enabled targets by
-    novelty (never scraped & lowest duplicate rate first), priority, and staleness.
+    Filter out cooled-down/exhausted targets, rank remaining enabled targets by
+    novelty (never scraped, lowest duplicate rate, shallower page depth first),
+    and diversify the selected batch across distinct cities and niches.
     """
     current_now = now or datetime.now(timezone.utc)
+    target_limit = max(0, int(limit))
+    if target_limit == 0:
+        return []
+
     eligible = [row for row in rows if not is_target_cooled_down(row, current_now)[0]]
 
-    def _sort_key(row: Dict[str, Any]) -> Tuple[int, int, int, str]:
+    def _sort_key(row: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
         streak_penalty = 1 if int(row.get("consecutive_low_yield") or 0) >= 1 else 0
         last_scraped = row.get("last_scraped_at")
         raw_dup_rate = row.get("last_duplicate_rate")
@@ -1167,11 +1191,64 @@ def rank_target_queue(
                 novelty_bucket = 2
             else:
                 novelty_bucket = 3
+        page_depth_bucket = 0 if int(row.get("next_page_offset") or 0) == 0 else 1
         priority = int(row.get("priority") or 5)
         last_ts = str(last_scraped or "")
-        return (streak_penalty, novelty_bucket, priority, last_ts)
+        return (streak_penalty, novelty_bucket, page_depth_bucket, priority, last_ts)
 
-    return sorted(eligible, key=_sort_key)[: max(0, int(limit))]
+    ordered = sorted(eligible, key=_sort_key)
+
+    selected: List[Dict[str, Any]] = []
+    selected_indices: set = set()
+    used_cities: set = set()
+    used_industries: set = set()
+
+    # Pass 1: maximize diversity (new city AND new industry)
+    for idx, row in enumerate(ordered):
+        if len(selected) >= target_limit:
+            break
+        city = str(row.get("city") or "").strip().lower()
+        industry = str(row.get("industry") or "").strip().lower()
+        city_ok = not city or city not in used_cities
+        ind_ok = not industry or industry not in used_industries
+        if city_ok and ind_ok:
+            selected.append(row)
+            selected_indices.add(idx)
+            if city:
+                used_cities.add(city)
+            if industry:
+                used_industries.add(industry)
+
+    # Pass 2: relax to new city OR new industry
+    if len(selected) < target_limit:
+        for idx, row in enumerate(ordered):
+            if len(selected) >= target_limit:
+                break
+            if idx in selected_indices:
+                continue
+            city = str(row.get("city") or "").strip().lower()
+            industry = str(row.get("industry") or "").strip().lower()
+            city_ok = not city or city not in used_cities
+            ind_ok = not industry or industry not in used_industries
+            if city_ok or ind_ok:
+                selected.append(row)
+                selected_indices.add(idx)
+                if city:
+                    used_cities.add(city)
+                if industry:
+                    used_industries.add(industry)
+
+    # Pass 3: fill any remaining slots in strict ranked order
+    if len(selected) < target_limit:
+        for idx, row in enumerate(ordered):
+            if len(selected) >= target_limit:
+                break
+            if idx in selected_indices:
+                continue
+            selected.append(row)
+            selected_indices.add(idx)
+
+    return selected
 
 
 def fetch_next_targets(limit: int = 2) -> List[Dict[str, Any]]:
@@ -1183,7 +1260,7 @@ def fetch_next_targets(limit: int = 2) -> List[Dict[str, Any]]:
         return []
 
     schema = get_supabase_schema_client()
-    candidate_limit = max(int(limit) * 5, 25)
+    candidate_limit = max(int(limit) * 6, 40)
     resp = (
         schema.table("target_queue")
         .select("*")

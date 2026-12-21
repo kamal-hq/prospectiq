@@ -726,21 +726,22 @@ def sync_live_provider_quotas() -> Dict[str, Dict[str, Any]]:
 
 def compute_run_budget(
     usage_snapshot: Optional[Dict[str, Dict[str, Any]]] = None,
-    runs_per_day: int = 3,
+    runs_per_day: int = 6,
     serpapi_total_limit: Optional[int] = None,
     brave_total_limit: int = config.BRAVE_MONTHLY_QUOTA,
     now: Optional[datetime] = None,
 ) -> Dict[str, int]:
     """
     Compute safe target counts for the current automated cron run across SerpApi
-    and Brave Search lanes. Enforces strict free ceilings (reserving 50 SerpApi
-    credits for manual runs and capping Brave cron at 990/1000).
+    and Brave Search lanes using per-key deadline allocation (EDF). Enforces strict
+    free ceilings (reserving 50 SerpApi credits for manual runs and capping Brave
+    cron at 990/1000).
     """
     snap = usage_snapshot if usage_snapshot is not None else get_quota_snapshot()
     current_now = now or datetime.now(timezone.utc)
     rpd = max(1, int(runs_per_day))
 
-    # SerpApi lane budget
+    # SerpApi lane budget (per-key Earliest-Renewal-First deadline allocation)
     serp_info = snap.get("serpapi") or {}
     serp_used = max(0, int(serp_info.get("calls_used") or 0))
     serp_total = max(
@@ -756,20 +757,54 @@ def compute_run_budget(
     serp_remaining_auto = max(0, serp_auto_cap - serp_used)
 
     key_meta = (serp_info.get("metadata") or {}).get("keys") or _SERPAPI_LIVE_KEY_STATE
-    serp_renewal_days: List[int] = []
+    key_entries: List[Dict[str, int]] = []
     if isinstance(key_meta, dict) and key_meta:
         for kinfo in key_meta.values():
-            if isinstance(kinfo, dict) and int(kinfo.get("left", 1) or 0) > 0:
-                serp_renewal_days.append(int(kinfo.get("renewal_day") or config.SERPAPI_KEY_1_RENEWAL_DAY))
-    if not serp_renewal_days:
-        serp_renewal_days = [int(k.get("renewal_day") or config.SERPAPI_KEY_1_RENEWAL_DAY) for k in config.get_serpapi_keys()]
-    if not serp_renewal_days:
-        serp_renewal_days = [config.SERPAPI_KEY_1_RENEWAL_DAY]
+            if not isinstance(kinfo, dict):
+                continue
+            left_val = int(kinfo.get("left", 0) or 0)
+            if left_val > 0:
+                key_entries.append(
+                    {
+                        "renewal_day": int(kinfo.get("renewal_day") or config.SERPAPI_KEY_1_RENEWAL_DAY),
+                        "left": left_val,
+                    }
+                )
+    if not key_entries:
+        for cfg_key in config.get_serpapi_keys():
+            key_entries.append(
+                {
+                    "renewal_day": int(cfg_key.get("renewal_day") or config.SERPAPI_KEY_1_RENEWAL_DAY),
+                    "left": int(cfg_key.get("monthly_limit") or config.SERPAPI_PER_KEY_QUOTA),
+                }
+            )
+    if not key_entries:
+        key_entries = [
+            {
+                "renewal_day": config.SERPAPI_KEY_1_RENEWAL_DAY,
+                "left": max(serp_remaining_auto, config.SERPAPI_PER_KEY_QUOTA),
+            }
+        ]
 
-    serp_days_left = max(days_until_renewal(d, current_now) for d in serp_renewal_days)
-    serp_runs_left = max(1, serp_days_left * rpd)
+    # Sort soonest-expiring key first and distribute remaining auto budget across deadlines
+    key_entries.sort(key=lambda item: compute_next_renewal_date(item["renewal_day"], current_now))
+    unallocated = serp_remaining_auto
+    needed_per_run = 0.0
+    for item in key_entries:
+        if unallocated <= 0:
+            break
+        alloc = min(item["left"], unallocated)
+        if alloc <= 0:
+            continue
+        days_left = days_until_renewal(item["renewal_day"], current_now)
+        needed_per_run += alloc / max(1, days_left * rpd)
+        unallocated -= alloc
+    if unallocated > 0:
+        earliest_days = days_until_renewal(key_entries[0]["renewal_day"], current_now)
+        needed_per_run += unallocated / max(1, earliest_days * rpd)
+
     serp_for_run = (
-        min(serp_remaining_auto, max(1, min(8, math.ceil(serp_remaining_auto / serp_runs_left))))
+        min(serp_remaining_auto, max(1, min(10, math.ceil(needed_per_run))))
         if serp_remaining_auto > 0
         else 0
     )
@@ -782,7 +817,7 @@ def compute_run_budget(
     brave_days_left = days_until_renewal(config.BRAVE_RENEWAL_DAY, current_now)
     brave_runs_left = max(1, brave_days_left * rpd)
     brave_for_run = (
-        min(brave_remaining_auto, max(1, min(14, math.ceil(brave_remaining_auto / brave_runs_left))))
+        min(brave_remaining_auto, max(1, min(18, math.ceil(brave_remaining_auto / brave_runs_left))))
         if brave_remaining_auto > 0
         else 0
     )

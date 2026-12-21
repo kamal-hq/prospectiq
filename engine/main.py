@@ -274,8 +274,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--runs-per-day",
         type=int,
-        default=3,
-        help="Scheduled runs per UTC day used for monthly budget pacing (default: 3)",
+        default=6,
+        help="Scheduled runs per UTC day used for monthly budget pacing (default: 6)",
     )
     parser.add_argument(
         "--sync-quotas",

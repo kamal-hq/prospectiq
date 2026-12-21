@@ -290,6 +290,33 @@ export const EVERGREEN_NICHES: EvergreenNiche[] = [
   { name: "Dry Cleaners", vertical: "Beauty, Fitness & Local Events", source_vertical: "Clothing & Accessories", ticket_tier: "MEDIUM" },
 ];
 
+function interleaveByVertical(niches: EvergreenNiche[]): EvergreenNiche[] {
+  const buckets = new Map<string, EvergreenNiche[]>();
+  const order: string[] = [];
+  for (const item of niches) {
+    if (!buckets.has(item.vertical)) {
+      buckets.set(item.vertical, []);
+      order.push(item.vertical);
+    }
+    buckets.get(item.vertical)!.push(item);
+  }
+  const out: EvergreenNiche[] = [];
+  let idx = 0;
+  while (true) {
+    let added = false;
+    for (const v of order) {
+      const bucket = buckets.get(v)!;
+      if (idx < bucket.length) {
+        out.push(bucket[idx]);
+        added = true;
+      }
+    }
+    if (!added) break;
+    idx += 1;
+  }
+  return out;
+}
+
 export function suggestFreshPairs(
   existingPairs: Array<{ city: string; industry: string }>,
   cities: string[] = SUGGESTED_CITIES,
@@ -309,24 +336,29 @@ export function suggestFreshPairs(
       ? EVERGREEN_NICHES.filter((n) => n.vertical.toLowerCase() === vertical.toLowerCase())
       : EVERGREEN_NICHES;
 
-  const prioritized = [...pool].sort((a, b) => {
-    if (a.ticket_tier === b.ticket_tier) return 0;
-    return a.ticket_tier === "HIGH" ? -1 : 1;
-  });
+  const highTier = interleaveByVertical(pool.filter((n) => n.ticket_tier === "HIGH"));
+  const mediumTier = interleaveByVertical(pool.filter((n) => n.ticket_tier !== "HIGH"));
 
   const out: FreshTargetSuggestion[] = [];
-  for (const niche of prioritized) {
-    for (const city of cleanCities) {
-      const key = `${city.toLowerCase()}||${niche.name.toLowerCase()}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        city,
-        industry: niche.name,
-        vertical: niche.vertical,
-        ticket_tier: niche.ticket_tier,
-      });
-      if (out.length >= limit) return out;
+  const cCount = cleanCities.length;
+  for (const tierNiches of [highTier, mediumTier]) {
+    const nCount = tierNiches.length;
+    if (!nCount) continue;
+    for (let roundShift = 0; roundShift < cCount; roundShift += 1) {
+      for (let step = 0; step < nCount; step += 1) {
+        const niche = tierNiches[step];
+        const city = cleanCities[(step + roundShift) % cCount];
+        const key = `${city.toLowerCase()}||${niche.name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          city,
+          industry: niche.name,
+          vertical: niche.vertical,
+          ticket_tier: niche.ticket_tier,
+        });
+        if (out.length >= limit) return out;
+      }
     }
   }
   return out;
